@@ -136,6 +136,40 @@ service cloud.firestore {
       );
     }
 
+    // Telegram subscribers — one doc per Telegram chat subscribed to
+    // either an org or an individual user's alerts. Doc ID = chatId.
+    // Fields: { scope: "org"|"user", scopeId, telegramFirstName,
+    // telegramUsername, subscribedAt, isActive }.
+    //
+    // Reads:
+    //   - super-admin: all rows (Admin > Notifications > Telegram page)
+    //   - org admin:  rows WHERE scope=="org" AND scopeId == my orgId
+    //                 (shown on /org/notifications subscriber list)
+    //   - individual: rows WHERE scope=="user" AND scopeId == my uid
+    //                 (shown on /profile/notifications subscriber list)
+    // Writes:
+    //   - Create: Cloud Functions ONLY (admin SDK bypasses rules).
+    //     Client code never calls setDoc on this collection; the bot
+    //     webhook handles all subscription creation.
+    //   - Delete: super-admin OR the scope owner (for the Remove
+    //     subscriber button on /org/notifications or
+    //     /profile/notifications).
+    match /telegramSubscribers/{chatId} {
+      allow read: if request.auth != null && (
+        isSuperAdmin() ||
+        (resource.data.scope == "user" && resource.data.scopeId == request.auth.uid) ||
+        (resource.data.scope == "org"  && isOrgMember(resource.data.scopeId))
+      );
+      allow delete: if request.auth != null && (
+        isSuperAdmin() ||
+        (resource.data.scope == "user" && resource.data.scopeId == request.auth.uid) ||
+        (resource.data.scope == "org"  && isOrgAdmin(resource.data.scopeId))
+      );
+      // Create / update happens server-side via Cloud Functions using
+      // the admin SDK — no client-side writes allowed.
+      allow create, update: if false;
+    }
+
     // Helper functions
     function isSuperAdmin() {
       return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == "superadmin";

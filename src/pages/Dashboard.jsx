@@ -5,7 +5,7 @@ import { useDebugMode } from "../context/DebugModeContext";
 import { useDevices } from "../hooks/useDevices";
 import { useDashboardAlertSound } from "../hooks/useDashboardAlertSound";
 import { useDebouncedAlerts } from "../hooks/useDebouncedAlerts";
-import { getOrgGroups, updateUserDoc, updateOrgGroup, unsubscribeFromDevice, removeDeviceFromOrg } from "../firebase/db";
+import { getOrgGroups, updateUserDoc, updateOrgGroup, unsubscribeFromDevice, removeDeviceFromOrg, getRemoveFromOrgImpact } from "../firebase/db";
 import DeviceCard from "../components/DeviceCard/DeviceCard";
 import DeviceAnalyticsModal from "../components/Analytics/DeviceAnalyticsModal";
 import NotificationPermissionBanner from "../components/NotificationPermissionBanner";
@@ -364,7 +364,45 @@ export default function Dashboard() {
     const label = deviceName || deviceCode;
     if (isOrg) {
       if (!orgId) return;
-      if (!confirm(`Remove ${label} from ${userData?.orgName || "the organisation"}'s dashboard?\n\nThis affects every org member. Device data and history are preserved — a new orgAdmin can re-add the device later.`)) return;
+      // Fetch impact BEFORE showing the confirm so admin sees the real
+      // effect of what they're about to do (count of personal subs who
+      // lose access, whether the owner stays, whether "open" mode
+      // exempts anyone). Spec locked 2026-12-09.
+      let impact;
+      try {
+        impact = await getRemoveFromOrgImpact(orgId, deviceCode);
+      } catch (e) {
+        console.warn("getRemoveFromOrgImpact failed, using generic confirm:", e);
+        impact = null;
+      }
+      const orgName = userData?.orgName || "the organisation";
+      let msg;
+      if (!impact) {
+        msg = `Remove ${label} from ${orgName}?\n\nThis affects every org member. Device data and history are preserved.`;
+      } else if (!impact.willWipe) {
+        // Open-mode device — detach-from-org is non-destructive.
+        msg =
+          `Remove ${label} from ${orgName}?\n\n` +
+          `This device is marked OPEN — all personal subscribers keep access.\n` +
+          `It will just disappear from your org's dashboard.\n\n` +
+          `Super-admin can restore the org attachment later.`;
+      } else {
+        // Private (invite/pin) — non-owner personal subs will be wiped.
+        const ownerLine = impact.ownerInfo
+          ? `  • ${impact.ownerInfo.name || impact.ownerInfo.email || "the current owner"} stays as device owner\n`
+          : `  • Device has no owner — becomes available for a new owner to claim\n`;
+        const subLine = impact.nonOwnerSubCount > 0
+          ? `  • ${impact.nonOwnerSubCount} personal subscriber${impact.nonOwnerSubCount === 1 ? "" : "s"} will lose access\n`
+          : `  • No personal subscribers to remove\n`;
+        msg =
+          `Remove ${label} from ${orgName}?\n\n` +
+          `This will:\n` +
+          `  • Remove it from every org member's dashboard\n` +
+          subLine +
+          ownerLine +
+          `\nCannot be undone from your side — only super-admin can restore.`;
+      }
+      if (!confirm(msg)) return;
       try {
         await removeDeviceFromOrg(orgId, deviceCode);
         // Firestore delete doesn't trigger useDevices's listeners

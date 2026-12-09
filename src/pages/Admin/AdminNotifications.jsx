@@ -175,15 +175,26 @@ export default function AdminNotifications() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
-        <h1 className="text-2xl font-bold text-gray-900">Notifications</h1>
-        <button
-          onClick={loadAll}
-          disabled={refreshing}
-          className="bg-gray-100 hover:bg-gray-200 text-sm px-3 py-1.5 rounded-lg font-medium disabled:opacity-50"
-        >
-          {refreshing ? "Refreshing…" : "Refresh"}
-        </button>
+      <div className="flex items-center justify-between flex-wrap gap-2">
+        <h1 className="text-2xl font-bold text-gray-900">Notifications — Web push</h1>
+        <div className="flex items-center gap-2">
+          {/* Channels sub-nav — small inline tabs so super-admin can
+              pivot between web push and Telegram without going back
+              through the main nav. */}
+          <a
+            href="/admin/notifications/telegram"
+            className="text-sm px-3 py-1.5 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 font-medium"
+          >
+            Telegram →
+          </a>
+          <button
+            onClick={loadAll}
+            disabled={refreshing}
+            className="bg-gray-100 hover:bg-gray-200 text-sm px-3 py-1.5 rounded-lg font-medium disabled:opacity-50"
+          >
+            {refreshing ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
       </div>
 
       {/* Filters */}

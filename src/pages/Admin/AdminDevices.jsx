@@ -1,9 +1,10 @@
 import { useState, useEffect, useRef, useMemo } from "react";
 import { useSearchParams } from "react-router-dom";
-import { getAllDevices, approvePendingDevice, registerDevice, updateDevice, deleteDeviceFromCatalog, getAllUsers, getAllOrgs, subscribeToDevice, assignDeviceOwner, getDeviceSubscribers, setDeviceWarranty, seedDeviceWarranties, bulkSetDeviceWarranty, getOrgDevices } from "../../firebase/db";
+import { getAllDevices, approvePendingDevice, registerDevice, updateDevice, deleteDeviceFromCatalog, getAllUsers, getAllOrgs, subscribeToDevice, assignDeviceOwner, getDeviceSubscribers, setDeviceWarranty, seedDeviceWarranties, bulkSetDeviceWarranty, getOrgDevices, transferDeviceToOrg, transferDeviceToUser, setDeviceAccess } from "../../firebase/db";
 import { useAuth } from "../../context/AuthContext";
 import { sendTestCommand, sendTestCommandAwaitAck, sendRestartCommand, getPendingDevicesRTDB, listenToDeviceLive, listenToDeviceInfo, listenToValveConfig, setAnalyticsEnabled, setDiagnosticsEnabled, setNotifyEnabled, bulkSetConfigFlag, getDevicesInfoMap, getDevicesLiveMap, getDevicesConfigMap, getDeviceInfo, deleteHistoryOlderThan } from "../../firebase/rtdb";
 import { QRCodeSVG } from "qrcode.react";
+import { downloadOwnerDeviceCsv } from "../../utils/ownerDeviceCsv";
 
 const DEVICE_CLASS = { 1: "Valve", 2: "Sensor", 3: "Motor", 4: "Pump Panel", "senseflowstandard": "SenseFlow Standard" };
 // Which device classes actually have "sensors" (probes/ultrasonic) — used
@@ -34,6 +35,30 @@ export default function AdminDevices() {
   // the superadmin cleanup or by legacy accidental subscriptions.
   const [assignOwnerFor, setAssignOwnerFor] = useState(null);
   const [assignOwnerPick, setAssignOwnerPick] = useState("");
+  // Org-transfer section state (inside the same Assign Owner modal).
+  // Lets super-admin move a device from its current org to a different
+  // one (or release it entirely). Separate from user-level ownership —
+  // a device can be in an org AND have ownerUid null simultaneously
+  // (org-owned, no personal owner).
+  const [assignOwnerOrgPick, setAssignOwnerOrgPick] = useState("");
+  // Unified ownership picker state. The "Ownership" section lets
+  // super-admin transfer to an org OR an individual. Whichever is
+  // picked wins — they're mutually exclusive. `assignOwnerPickKind`
+  // disambiguates: "org" | "user" | "" (nothing picked yet). The
+  // existing assignOwnerOrgPick holds org IDs; assignOwnerUserPick
+  // holds the uid when kind === "user".
+  const [assignOwnerPickKind, setAssignOwnerPickKind] = useState(""); // "" | "org" | "user"
+  const [assignOwnerUserPick, setAssignOwnerUserPick] = useState("");
+  const [assignOwnerSearch, setAssignOwnerSearch] = useState("");
+  const [assignOwnerTransferring, setAssignOwnerTransferring] = useState(false);
+  // Access Mode section inside the Owner modal. Super-admin can flip
+  // between "invite" (private, owner-gated via invite links), "pin"
+  // (private, PIN-gated), or "open" (public — anyone with the QR can
+  // subscribe AND removing from org doesn't wipe non-owner subs).
+  // See removeDeviceFromOrg in db.js for why "open" is the safety flag.
+  const [assignOwnerAccessMode, setAssignOwnerAccessMode] = useState("invite");
+  const [assignOwnerAccessPin,  setAssignOwnerAccessPin]  = useState("");
+  const [assignOwnerAccessSaving, setAssignOwnerAccessSaving] = useState(false);
   const [showManualAdd, setShowManualAdd] = useState(false);
   const [manualForm, setManualForm] = useState({
     deviceCode: "", deviceClass: 2, sensorType: 1, sensorCount: 4,
@@ -658,12 +683,36 @@ export default function AdminDevices() {
         setAssignOwnerSubs(subs || []);
         // Preselect the current owner if the device already has one.
         setAssignOwnerPick(assignOwnerFor.ownerUid || "");
+        // Preselect the current attachment in the unified picker:
+        //   - If attached to an org → pre-pick that org row
+        //   - Else if has an individual owner → pre-pick that user row
+        //   - Else → nothing picked
+        const currentOrg = deviceOrgMap[assignOwnerFor.deviceCode] || null;
+        if (currentOrg) {
+          setAssignOwnerPickKind("org");
+          setAssignOwnerOrgPick(currentOrg);
+          setAssignOwnerUserPick("");
+        } else if (assignOwnerFor.ownerUid) {
+          setAssignOwnerPickKind("user");
+          setAssignOwnerUserPick(assignOwnerFor.ownerUid);
+          setAssignOwnerOrgPick("");
+        } else {
+          setAssignOwnerPickKind("");
+          setAssignOwnerOrgPick("");
+          setAssignOwnerUserPick("");
+        }
+        setAssignOwnerSearch("");
+        // Pre-fill Access Mode section with the device's current
+        // accessMode (falls back to "invite" when unset — matches
+        // Subscribe.jsx's default).
+        setAssignOwnerAccessMode(assignOwnerFor.accessMode || "invite");
+        setAssignOwnerAccessPin(assignOwnerFor.accessPin || "");
       } catch (e) {
         console.warn("assign owner subs load failed:", e);
         setAssignOwnerSubs([]);
       }
     })();
-  }, [assignOwnerFor]);
+  }, [assignOwnerFor, deviceOrgMap]);
 
   async function handleAssignOwner() {
     if (!assignOwnerFor) return;
@@ -677,6 +726,144 @@ export default function AdminDevices() {
       await load();
     } catch (e) {
       alert("Assign failed: " + (e?.message || e));
+    }
+  }
+
+  // Super-admin-only. Atomically move a device from its current org
+  // (if any) to the newly-picked org. Pass "" / null to RELEASE —
+  // removes from current org, leaves it unattached (available for
+  // individual subscription or a later re-assignment).
+  //
+  // Prevents the two-orgs-per-device bug: the raw addDeviceToOrg
+  // helper is now wrapped by addDeviceToOrgGuarded in the Subscribe
+  // flow, but super-admin uses this transferDeviceToOrg here to
+  // intentionally override (that's the legitimate "move" path).
+  async function handleTransferDeviceOrg() {
+    if (!assignOwnerFor) return;
+    const code = assignOwnerFor.deviceCode;
+    const newOrgId = assignOwnerOrgPick || null;
+    const currentOrgId = deviceOrgMap[code] || null;
+    if ((currentOrgId || "") === (newOrgId || "")) {
+      // No-op — picked org same as current. Avoid Firestore writes.
+      setAssignOwnerFor(null);
+      return;
+    }
+    const newOrgName = newOrgId ? (orgsMap[newOrgId]?.name || newOrgId) : "(unattached)";
+    const curOrgName = currentOrgId ? (orgsMap[currentOrgId]?.name || currentOrgId) : "(unattached)";
+    if (!confirm(`Transfer ${code} from ${curOrgName} → ${newOrgName}?`)) return;
+    setAssignOwnerTransferring(true);
+    try {
+      await transferDeviceToOrg(code, newOrgId, assignOwnerFor.deviceName || code, user.uid);
+      setAssignOwnerFor(null);
+      await load();
+    } catch (e) {
+      alert("Transfer failed: " + (e?.message || e));
+    } finally {
+      setAssignOwnerTransferring(false);
+    }
+  }
+
+  // Unified ownership transfer — branches on assignOwnerPickKind.
+  // "org" → calls transferDeviceToOrg (existing path)
+  // "user" → calls transferDeviceToUser (new path)
+  // Nothing → acts as "release" (clears both org attachment AND
+  // individual ownerUid, matches super-admin's "no owner" intent).
+  async function handleUnifiedOwnershipTransfer() {
+    if (!assignOwnerFor) return;
+    const code = assignOwnerFor.deviceCode;
+    const deviceName = assignOwnerFor.deviceName || code;
+
+    const currentOrgId = deviceOrgMap[code] || null;
+    const currentOwnerUid = assignOwnerFor.ownerUid || null;
+
+    // Build a human description for the confirm dialog so super-admin
+    // sees exactly what's about to change.
+    const curLabel = currentOrgId
+      ? `${orgsMap[currentOrgId]?.name || currentOrgId} (org)`
+      : (currentOwnerUid ? `${usersMap[currentOwnerUid]?.displayName || usersMap[currentOwnerUid]?.email || currentOwnerUid} (individual)` : "(unowned)");
+
+    let newLabel, confirmAction;
+    if (assignOwnerPickKind === "org" && assignOwnerOrgPick) {
+      const name = orgsMap[assignOwnerOrgPick]?.name || assignOwnerOrgPick;
+      newLabel = `${name} (org)`;
+      confirmAction = () => transferDeviceToOrg(code, assignOwnerOrgPick, deviceName, user.uid);
+    } else if (assignOwnerPickKind === "user" && assignOwnerUserPick) {
+      const u = usersMap[assignOwnerUserPick];
+      const name = u?.displayName || u?.email || assignOwnerUserPick;
+      newLabel = `${name} (individual)`;
+      confirmAction = () => transferDeviceToUser(code, assignOwnerUserPick, deviceName, user.uid);
+    } else {
+      // Nothing picked — interpret as "release from everywhere".
+      newLabel = "(unowned)";
+      confirmAction = async () => {
+        // Clear org attachment via transferDeviceToOrg(null) + clear
+        // individual owner via transferDeviceToUser(null). Order:
+        // org first, then user, so ownerUid stays null at the end.
+        await transferDeviceToOrg(code, null, deviceName, user.uid);
+        await transferDeviceToUser(code, null, deviceName, user.uid);
+      };
+    }
+
+    if (curLabel === newLabel) {
+      setAssignOwnerFor(null);
+      return;
+    }
+    if (!confirm(`Transfer ${code}\nfrom ${curLabel}\n  → ${newLabel}?`)) return;
+
+    setAssignOwnerTransferring(true);
+    try {
+      await confirmAction();
+      setAssignOwnerFor(null);
+      setAssignOwnerPickKind("");
+      setAssignOwnerOrgPick("");
+      setAssignOwnerUserPick("");
+      setAssignOwnerSearch("");
+      await load();
+    } catch (e) {
+      alert("Transfer failed: " + (e?.message || e));
+    } finally {
+      setAssignOwnerTransferring(false);
+    }
+  }
+
+  // Super-admin-only save for the Access Mode section. Flipping to
+  // "open" is the explicit opt-out from the "wipe on org detach" rule —
+  // the removeDeviceFromOrg helper reads this flag and respects it.
+  // Warn before flipping TO open, because any stranger with the QR
+  // can then subscribe (not just invited users).
+  async function handleAccessModeSave() {
+    if (!assignOwnerFor) return;
+    const code = assignOwnerFor.deviceCode;
+    const newMode = assignOwnerAccessMode;
+    const currentMode = assignOwnerFor.accessMode || "invite";
+    if (newMode === currentMode && (newMode !== "pin" || assignOwnerAccessPin === (assignOwnerFor.accessPin || ""))) {
+      // No change — nothing to save.
+      return;
+    }
+    // PIN validation: when mode is "pin" we need at least 4 chars.
+    if (newMode === "pin" && assignOwnerAccessPin.trim().length < 4) {
+      alert("PIN must be at least 4 characters.");
+      return;
+    }
+    // Loud warning on "open" since it changes BOTH sharing semantics
+    // AND the destructive-detach safety behavior.
+    if (newMode === "open" && currentMode !== "open") {
+      const msg =
+        `Mark ${code} as OPEN?\n\n` +
+        `• Anyone with the device code / QR can subscribe directly (no invite needed)\n` +
+        `• Removing this device from an org will NOT wipe personal subscribers\n` +
+        `• No subscriber cap enforced\n\n` +
+        `Only use for community/shared tanks. Proceed?`;
+      if (!confirm(msg)) return;
+    }
+    setAssignOwnerAccessSaving(true);
+    try {
+      await setDeviceAccess(code, newMode, newMode === "pin" ? assignOwnerAccessPin.trim() : null);
+      await load();
+    } catch (e) {
+      alert("Save access mode failed: " + (e?.message || e));
+    } finally {
+      setAssignOwnerAccessSaving(false);
     }
   }
 
@@ -1368,6 +1555,25 @@ export default function AdminDevices() {
             className="bg-emerald-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-emerald-700">
             🛡️ Seed Warranty
           </button>
+          {/* Owner-device snapshot CSV. All data comes from maps
+              AdminDevices already has loaded (orgs, users, registered,
+              deviceOrgMap) — zero Firebase cost. Intended use:
+              super-admin pulls a "before" snapshot pre-deploying any
+              ownership-model change, "after" post-deploy, diffs in
+              Excel. Also useful for routine fleet reconciliation. */}
+          <button
+            onClick={() => downloadOwnerDeviceCsv({
+              registered,
+              orgs: Object.values(orgsMap),
+              users: Object.values(usersMap),
+              deviceOrgMap,
+            })}
+            disabled={loading || Object.keys(orgsMap).length === 0}
+            className="bg-slate-700 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-slate-800 disabled:opacity-50"
+            title="Download current owner → devices mapping as CSV"
+          >
+            📥 Export CSV
+          </button>
           <button onClick={() => setShowManualAdd(!showManualAdd)}
             className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700">
             + Add Manually
@@ -1917,68 +2123,312 @@ export default function AdminDevices() {
         </div>
       )}
 
-      {/* Assign Owner Modal — superadmin sets/clears deviceCatalog.ownerUid
-          for a device. Used when a device is stuck ownerless (e.g. after
-          the superadmin-cleanup nulled a legacy accidental owner) OR to
-          hand a device over to a different customer. */}
+      {/* Assign Owner / Attachment Modal — superadmin has TWO orthogonal
+          ownership levers here:
+            1. User-level ownership (deviceCatalog.ownerUid) — who is the
+               primary subscriber. Used for individual-owner tanks.
+            2. Org-level attachment (orgDevices/<orgId>/devices/<code>) —
+               which org (if any) this device belongs to. A device can be
+               in an org AND have ownerUid null (common for org tanks
+               added by super-admin before any user subscribes).
+          Both sections are shown in the same modal because they relate
+          to "who has this device". */}
       {assignOwnerFor && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4"
-             onClick={() => setAssignOwnerFor(null)}>
-          <div className="bg-white rounded-xl p-6 w-full max-w-md" onClick={(e) => e.stopPropagation()}>
-            <h3 className="font-bold text-lg mb-1">Assign device owner</h3>
-            <p className="text-xs text-gray-500 mb-1">{assignOwnerFor.deviceName || assignOwnerFor.deviceCode}</p>
-            <p className="font-mono text-[11px] text-gray-400 mb-4">{assignOwnerFor.deviceCode}</p>
+             onClick={() => !assignOwnerTransferring && setAssignOwnerFor(null)}>
+          {/* Three-region layout: pinned header, scrolling body, pinned
+              footer. max-h-[90vh] keeps the modal inside the viewport on
+              short laptop screens (previously the modal grew taller than
+              the window and sections at top/bottom got clipped). Only
+              the body scrolls — header title + device code and footer
+              Close button are always visible. */}
+          <div
+            className="bg-white rounded-xl w-full max-w-md max-h-[90vh] flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Pinned header */}
+            <div className="p-6 pb-3 border-b border-gray-100">
+              <h3 className="font-bold text-lg mb-1">Ownership & attachment</h3>
+              <p className="text-xs text-gray-500">{assignOwnerFor.deviceName || assignOwnerFor.deviceCode}</p>
+              <p className="font-mono text-[11px] text-gray-400">{assignOwnerFor.deviceCode}</p>
+            </div>
 
+            {/* Scrolling body — all three sections live here */}
+            <div className="flex-1 overflow-y-auto p-6 pt-4">
+
+            {/* Current state block — both rows at a glance so super-admin
+                always sees the ACTUAL state before editing. */}
             {(() => {
               const cur = ownerInfoFor(assignOwnerFor);
+              const curOrgId = deviceOrgMap[assignOwnerFor.deviceCode] || null;
+              const curOrgName = curOrgId ? (orgsMap[curOrgId]?.name || curOrgId) : null;
               return (
-                <div className="mb-3 text-xs px-3 py-2 rounded-lg bg-gray-50 border border-gray-200">
-                  <span className="text-gray-500">Current owner: </span>
-                  <span className="font-medium text-gray-900">
-                    {cur ? `${cur.name}${cur.email ? ` (${cur.email})` : ""}` : "— unassigned —"}
-                  </span>
+                <div className="mb-4 text-xs px-3 py-2 rounded-lg bg-gray-50 border border-gray-200 space-y-1">
+                  <div>
+                    <span className="text-gray-500">Current owner: </span>
+                    <span className="font-medium text-gray-900">
+                      {cur ? `${cur.name}${cur.email ? ` (${cur.email})` : ""}` : "— unassigned —"}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-gray-500">Attached to org: </span>
+                    <span className="font-medium text-gray-900">
+                      {curOrgName ? curOrgName : "— none —"}
+                    </span>
+                  </div>
                 </div>
               );
             })()}
 
-            <label className="block text-xs text-gray-500 mb-1">Pick a new owner from current subscribers</label>
-            {assignOwnerSubs.length === 0 ? (
-              <p className="text-xs text-gray-400 italic mb-3">
-                No subscribers yet. Ask the customer to scan the QR — the next real subscriber becomes owner naturally, or come back here to assign after.
-              </p>
-            ) : (
-              <select
-                value={assignOwnerPick}
-                onChange={(e) => setAssignOwnerPick(e.target.value)}
-                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm mb-3"
-              >
-                <option value="">— Unassigned (clear owner) —</option>
-                {assignOwnerSubs.map((s) => {
-                  const u = usersMap[s.uid];
-                  const label = u
-                    ? `${u.displayName || u.email || s.uid.substring(0, 12)}${u.email ? ` — ${u.email}` : ""}`
-                    : s.uid.substring(0, 24) + "…";
-                  return (
-                    <option key={s.uid} value={s.uid}>
-                      {label}{s.isOwner ? " (current owner)" : ""}
-                    </option>
-                  );
-                })}
-              </select>
-            )}
-
-            <div className="flex gap-2">
+            {/* ── Section 1: user-level owner ────────────────────── */}
+            <div className="mb-5">
+              <h4 className="text-xs font-semibold text-gray-700 mb-1 uppercase tracking-wide">User owner</h4>
+              <label className="block text-xs text-gray-500 mb-1">Pick a new owner from current subscribers</label>
+              {assignOwnerSubs.length === 0 ? (
+                <p className="text-xs text-gray-400 italic mb-2">
+                  No subscribers yet. Org-attached devices often have no user owner — that's fine.
+                </p>
+              ) : (
+                <select
+                  value={assignOwnerPick}
+                  onChange={(e) => setAssignOwnerPick(e.target.value)}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm mb-2"
+                >
+                  <option value="">— Unassigned (clear owner) —</option>
+                  {assignOwnerSubs.map((s) => {
+                    const u = usersMap[s.uid];
+                    const label = u
+                      ? `${u.displayName || u.email || s.uid.substring(0, 12)}${u.email ? ` — ${u.email}` : ""}`
+                      : s.uid.substring(0, 24) + "…";
+                    return (
+                      <option key={s.uid} value={s.uid}>
+                        {label}{s.isOwner ? " (current owner)" : ""}
+                      </option>
+                    );
+                  })}
+                </select>
+              )}
               <button
                 onClick={handleAssignOwner}
-                className="flex-1 bg-indigo-600 text-white py-2 rounded-lg text-sm font-medium hover:bg-indigo-700"
+                disabled={assignOwnerTransferring}
+                className="w-full bg-indigo-600 text-white py-1.5 rounded-lg text-sm font-medium hover:bg-indigo-700 disabled:opacity-50"
               >
-                {assignOwnerPick ? "Assign as Owner" : "Clear Owner"}
+                {assignOwnerPick ? "Set user owner" : "Clear user owner"}
               </button>
+            </div>
+
+            {/* ── Section 2: unified ownership picker (org or individual) ──
+                A device can belong to EITHER an org OR an individual user,
+                not both. Picker shows two labelled sections with a shared
+                search box so super-admin can quickly type a name/email.
+                Picking "" (nothing) = release from all ownership. */}
+            <div className="mb-4 pt-4 border-t border-gray-100">
+              <h4 className="text-xs font-semibold text-gray-700 mb-1 uppercase tracking-wide">Ownership</h4>
+              <p className="text-[11px] text-gray-500 mb-2">
+                Pick an organisation OR an individual user. Transfer is atomic — any existing attachment is cleared automatically. Leave nothing picked to release the device entirely.
+              </p>
+
+              <input
+                type="text"
+                value={assignOwnerSearch}
+                onChange={(e) => setAssignOwnerSearch(e.target.value)}
+                placeholder="Search org, user name, or email…"
+                disabled={assignOwnerTransferring}
+                className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm mb-3 disabled:opacity-50"
+              />
+
+              <div className="max-h-56 overflow-y-auto border border-gray-200 rounded-lg mb-3 divide-y divide-gray-100 text-sm">
+                {/* Unpicked / release option */}
+                <label className="flex items-center gap-2 px-3 py-2 cursor-pointer hover:bg-gray-50">
+                  <input
+                    type="radio"
+                    name="ownership-pick"
+                    checked={!assignOwnerPickKind}
+                    onChange={() => { setAssignOwnerPickKind(""); setAssignOwnerOrgPick(""); setAssignOwnerUserPick(""); }}
+                    disabled={assignOwnerTransferring}
+                  />
+                  <span className="text-gray-700 italic">— Unowned (release from everyone) —</span>
+                </label>
+
+                {/* Organisations section */}
+                {(() => {
+                  const q = assignOwnerSearch.trim().toLowerCase();
+                  const orgs = Object.values(orgsMap)
+                    .filter((o) => !q || (o.name || o.orgId).toLowerCase().includes(q))
+                    .sort((a, b) => (a.name || a.orgId).localeCompare(b.name || b.orgId));
+                  if (orgs.length === 0) return null;
+                  return (
+                    <>
+                      <div className="px-3 py-1 bg-slate-50 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                        🏢 Organisations
+                      </div>
+                      {orgs.map((o) => {
+                        const isPicked = assignOwnerPickKind === "org" && assignOwnerOrgPick === o.orgId;
+                        return (
+                          <label key={`org-${o.orgId}`} className={`flex items-center gap-2 px-3 py-2 cursor-pointer hover:bg-gray-50 ${isPicked ? "bg-emerald-50" : ""}`}>
+                            <input
+                              type="radio"
+                              name="ownership-pick"
+                              checked={isPicked}
+                              onChange={() => { setAssignOwnerPickKind("org"); setAssignOwnerOrgPick(o.orgId); setAssignOwnerUserPick(""); }}
+                              disabled={assignOwnerTransferring}
+                            />
+                            <span className="font-medium text-gray-900">{o.name || o.orgId}</span>
+                            <span className="text-[10px] text-gray-500 ml-auto">org</span>
+                          </label>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
+
+                {/* Individuals section — only users with role "individual"
+                    appear here. Org members / orgAdmins are managed via
+                    the org path, not personal. */}
+                {(() => {
+                  const q = assignOwnerSearch.trim().toLowerCase();
+                  const indiv = Object.values(usersMap)
+                    .filter((u) => u.role === "individual")
+                    .filter((u) => !q ||
+                      (u.displayName || "").toLowerCase().includes(q) ||
+                      (u.email       || "").toLowerCase().includes(q)
+                    )
+                    .sort((a, b) => (a.displayName || a.email || "").localeCompare(b.displayName || b.email || ""));
+                  if (indiv.length === 0 && !q) {
+                    return (
+                      <>
+                        <div className="px-3 py-1 bg-slate-50 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                          👤 Individuals
+                        </div>
+                        <div className="px-3 py-2 text-[11px] text-gray-400 italic">No individual users registered yet.</div>
+                      </>
+                    );
+                  }
+                  if (indiv.length === 0) return null;
+                  return (
+                    <>
+                      <div className="px-3 py-1 bg-slate-50 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                        👤 Individuals
+                      </div>
+                      {indiv.map((u) => {
+                        const isPicked = assignOwnerPickKind === "user" && assignOwnerUserPick === u.uid;
+                        return (
+                          <label key={`usr-${u.uid}`} className={`flex items-center gap-2 px-3 py-2 cursor-pointer hover:bg-gray-50 ${isPicked ? "bg-emerald-50" : ""}`}>
+                            <input
+                              type="radio"
+                              name="ownership-pick"
+                              checked={isPicked}
+                              onChange={() => { setAssignOwnerPickKind("user"); setAssignOwnerUserPick(u.uid); setAssignOwnerOrgPick(""); }}
+                              disabled={assignOwnerTransferring}
+                            />
+                            <div className="flex-1 min-w-0">
+                              <div className="font-medium text-gray-900 truncate">{u.displayName || u.email || u.uid.substring(0, 12)}</div>
+                              {u.email && <div className="text-[11px] text-gray-500 truncate">{u.email}</div>}
+                            </div>
+                            <span className="text-[10px] text-gray-500 ml-auto">individual</span>
+                          </label>
+                        );
+                      })}
+                    </>
+                  );
+                })()}
+              </div>
+
+              <button
+                onClick={handleUnifiedOwnershipTransfer}
+                disabled={assignOwnerTransferring}
+                className="w-full bg-emerald-600 text-white py-1.5 rounded-lg text-sm font-medium hover:bg-emerald-700 disabled:opacity-50 flex items-center justify-center gap-1.5"
+              >
+                {assignOwnerTransferring && (
+                  <svg className="animate-spin h-3 w-3" viewBox="0 0 24 24" fill="none">
+                    <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" className="opacity-25" />
+                    <path d="M4 12a8 8 0 018-8" stroke="currentColor" strokeWidth="4" fill="none" className="opacity-75" />
+                  </svg>
+                )}
+                {assignOwnerTransferring
+                  ? "Transferring…"
+                  : assignOwnerPickKind === "org" && assignOwnerOrgPick
+                      ? `Transfer to ${orgsMap[assignOwnerOrgPick]?.name || assignOwnerOrgPick}`
+                      : assignOwnerPickKind === "user" && assignOwnerUserPick
+                        ? `Transfer to ${usersMap[assignOwnerUserPick]?.displayName || usersMap[assignOwnerUserPick]?.email || "user"}`
+                        : "Release ownership"}
+              </button>
+            </div>
+
+            {/* ── Section 3: Access mode (how new subscribers get in) ──
+                This is also the safety flag for the "wipe on org detach"
+                rule. See removeDeviceFromOrg in db.js — when accessMode
+                is "open", detaching from org DOES NOT wipe personal subs.
+                Super-admin uses this to mark community/shared tanks as
+                exempt from the ownership-takeover cleanup. */}
+            <div className="mb-4 pt-4 border-t border-gray-100">
+              <h4 className="text-xs font-semibold text-gray-700 mb-1 uppercase tracking-wide">Access mode</h4>
+              <p className="text-[11px] text-gray-500 mb-2">
+                Controls how new subscribers join the device. "Open" also exempts the device from the subscriber-wipe that happens when it's removed from an org.
+              </p>
+              <div className="space-y-1 mb-3">
+                {[
+                  { value: "invite", label: "Invite-only",     hint: "Default. Requires owner-generated invite link to subscribe." },
+                  { value: "pin",    label: "PIN-protected",   hint: "Requires a numeric PIN (4+ chars) alongside the device code." },
+                  { value: "open",   label: "Open to all",     hint: "Anyone with the QR / code can subscribe. Detaching from org will NOT wipe subscribers." },
+                ].map((opt) => (
+                  <label
+                    key={opt.value}
+                    className={`flex items-start gap-2 p-2 rounded cursor-pointer hover:bg-gray-50 ${
+                      assignOwnerAccessMode === opt.value ? "bg-emerald-50" : ""
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="access-mode"
+                      value={opt.value}
+                      checked={assignOwnerAccessMode === opt.value}
+                      onChange={(e) => setAssignOwnerAccessMode(e.target.value)}
+                      disabled={assignOwnerAccessSaving}
+                      className="mt-0.5"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm font-medium text-gray-900">{opt.label}</div>
+                      <div className="text-[11px] text-gray-500">{opt.hint}</div>
+                    </div>
+                  </label>
+                ))}
+              </div>
+              {assignOwnerAccessMode === "pin" && (
+                <input
+                  type="text"
+                  value={assignOwnerAccessPin}
+                  onChange={(e) => setAssignOwnerAccessPin(e.target.value)}
+                  placeholder="Set PIN (min 4 characters)"
+                  disabled={assignOwnerAccessSaving}
+                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono mb-2 disabled:opacity-50"
+                />
+              )}
+              <button
+                onClick={handleAccessModeSave}
+                disabled={assignOwnerAccessSaving}
+                className="w-full bg-indigo-600 text-white py-1.5 rounded-lg text-sm font-medium hover:bg-indigo-700 disabled:opacity-50 flex items-center justify-center gap-1.5"
+              >
+                {assignOwnerAccessSaving && (
+                  <svg className="animate-spin h-3 w-3" viewBox="0 0 24 24" fill="none">
+                    <circle cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" className="opacity-25" />
+                    <path d="M4 12a8 8 0 018-8" stroke="currentColor" strokeWidth="4" fill="none" className="opacity-75" />
+                  </svg>
+                )}
+                {assignOwnerAccessSaving ? "Saving…" : "Save access mode"}
+              </button>
+            </div>
+            </div>
+            {/* End scrolling body — pinned footer follows */}
+
+            {/* Pinned footer */}
+            <div className="p-4 border-t border-gray-100">
               <button
                 onClick={() => setAssignOwnerFor(null)}
-                className="px-4 py-2 bg-gray-100 text-gray-600 rounded-lg text-sm"
+                disabled={assignOwnerTransferring || assignOwnerAccessSaving}
+                className="w-full px-4 py-2 bg-gray-100 text-gray-600 rounded-lg text-sm disabled:opacity-50"
               >
-                Cancel
+                Close
               </button>
             </div>
           </div>

@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { httpsCallable } from "firebase/functions";
-import { getAllUsers, updateUserDoc, getUserSubscriptions, getAllPlans, getAllOrgs, removeSubscriber, addOrgMember, createOrg, removeOrgMember } from "../../firebase/db";
+import { getAllUsers, updateUserDoc, getUserSubscriptions, getAllPlans, getAllOrgs, removeSubscriber, addOrgMember, createOrg, removeOrgMember, updateOrgMemberRole } from "../../firebase/db";
 import { createUserAsSuperAdmin } from "../../firebase/auth";
 import { functions } from "../../firebase/config";
 import { useAuth } from "../../context/AuthContext";
@@ -115,8 +115,22 @@ export default function AdminUsers() {
       return;
     }
     // Same-family transitions (orgAdmin ↔ orgMember with existing orgId,
-    // or individual ↔ superadmin) are just a role field update.
-    await updateUserDoc(user.uid, { role: newRole });
+    // or individual ↔ superadmin). For org-role flips we must also
+    // sync the membership record — otherwise the Members list and the
+    // Organisation tab gate drift (the exact bug that let a "promoted"
+    // admin keep getting redirected to /dashboard).
+    if ((newRole === "orgAdmin" || newRole === "orgMember") && user.orgId) {
+      const membershipRole = newRole === "orgAdmin" ? "admin" : "viewer";
+      try {
+        await updateOrgMemberRole(user.orgId, user.uid, membershipRole, newRole);
+      } catch {
+        // Fall back to user-doc-only write if the member record doesn't
+        // exist yet (shouldn't happen for a user with orgId set, but safe).
+        await updateUserDoc(user.uid, { role: newRole });
+      }
+    } else {
+      await updateUserDoc(user.uid, { role: newRole });
+    }
     await load();
   }
 

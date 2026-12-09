@@ -5,7 +5,7 @@ import { useDevice } from "../hooks/useDevice";
 import {
   getDevice, unsubscribeFromDevice, isDeviceOwner, getDeviceSubscribers,
   setDeviceAccess, removeSubscriber, createDeviceInvite, getDeviceInvites,
-  updateUserDoc, getOrgGroups, removeDeviceFromOrg, updateOrgGroup,
+  updateUserDoc, getOrgGroups, removeDeviceFromOrg, getRemoveFromOrgImpact, updateOrgGroup,
 } from "../firebase/db";
 import { doc, updateDoc } from "firebase/firestore";
 import { db } from "../firebase/config";
@@ -425,7 +425,40 @@ function SensorValveMotorDetail({ code, live, info, isOnline }) {
   // no ownership concept — admin manages everything).
   async function handleRemoveFromOrg() {
     if (!orgId) return;
-    if (!confirm(`Remove this device from your organisation?\n\nThe device stays registered and can be re-added by scanning its QR code.`)) return;
+    // Fetch impact BEFORE showing the confirm so admin sees what the
+    // action actually does (locked 2026-12-09). Matches
+    // removeDeviceFromDashboard in Dashboard.jsx.
+    let impact;
+    try {
+      impact = await getRemoveFromOrgImpact(orgId, code);
+    } catch (e) {
+      console.warn("getRemoveFromOrgImpact failed, using generic confirm:", e);
+      impact = null;
+    }
+    let msg;
+    if (!impact) {
+      msg = `Remove this device from your organisation?\n\nThe device stays registered and can be re-added by scanning its QR code.`;
+    } else if (!impact.willWipe) {
+      msg =
+        `Remove this device from your organisation?\n\n` +
+        `This device is marked OPEN — all personal subscribers keep access.\n` +
+        `It will just disappear from your org's dashboard.`;
+    } else {
+      const ownerLine = impact.ownerInfo
+        ? `  • ${impact.ownerInfo.name || impact.ownerInfo.email || "the current owner"} stays as device owner\n`
+        : `  • Device has no owner — becomes available for a new owner to claim\n`;
+      const subLine = impact.nonOwnerSubCount > 0
+        ? `  • ${impact.nonOwnerSubCount} personal subscriber${impact.nonOwnerSubCount === 1 ? "" : "s"} will lose access\n`
+        : `  • No personal subscribers to remove\n`;
+      msg =
+        `Remove this device from your organisation?\n\n` +
+        `This will:\n` +
+        `  • Remove it from every org member's dashboard\n` +
+        subLine +
+        ownerLine +
+        `\nCannot be undone from your side — only super-admin can restore.`;
+    }
+    if (!confirm(msg)) return;
     try {
       await removeDeviceFromOrg(orgId, code);
       // Auto-detach from any wing that contains this device.

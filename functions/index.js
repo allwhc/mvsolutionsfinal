@@ -4,13 +4,16 @@
 
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { onValueWritten } from "firebase-functions/v2/database";
-import { initializeApp } from "firebase-admin/app";
+import { initializeApp, getApps } from "firebase-admin/app";
 import { getMessaging } from "firebase-admin/messaging";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import { getDatabase } from "firebase-admin/database";
 import { getAuth } from "firebase-admin/auth";
 
-initializeApp();
+// Idempotent init — telegram.js also guards against double-init when
+// imported first. Either call site wins; whichever runs first creates
+// the default app, the other no-ops.
+if (getApps().length === 0) initializeApp();
 
 const db = getFirestore();
 const messaging = getMessaging();
@@ -541,3 +544,6 @@ export const adminDeleteUser = onCall(
     };
   }
 );
+
+// ─── Telegram notifications — webhook + dispatcher ──────────────────
+export { telegramBotWebhook, onLiveWriteForTelegram } from "./telegram.js";

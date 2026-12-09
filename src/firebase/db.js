@@ -116,6 +116,18 @@ export async function addOrgMember(orgId, uid, data) {
   });
 }
 
+// Role change on an existing member. Keeps the two sources in sync:
+// the membership record (what the Members list reads) and the user doc
+// (what route gates + nav visibility read). Writing only one of these
+// was the long-standing bug where a "promoted" admin kept seeing
+// /org redirect them back to /dashboard.
+//   newMembershipRole: "admin" | "viewer"
+//   newUserRole:       "orgAdmin" | "orgMember"
+export async function updateOrgMemberRole(orgId, uid, newMembershipRole, newUserRole) {
+  await updateDoc(doc(db, "orgMembers", orgId, "members", uid), { role: newMembershipRole });
+  await updateDoc(doc(db, "users", uid), { role: newUserRole });
+}
+
 export async function getOrgMembers(orgId) {
   const snap = await getDocs(collection(db, "orgMembers", orgId, "members"));
   return snap.docs.map((d) => ({ uid: d.id, ...d.data() }));
@@ -225,13 +237,219 @@ export async function addDeviceToOrg(orgId, deviceCode, deviceName, addedByUid) 
   });
 }
 
+// Detach a device from an org AND (unless the device is marked
+// accessMode="open") wipe all non-owner personal subscribers.
+// Rule locked 2026-12-09:
+//   - private device (accessMode="invite" | "pin" | unset default):
+//     non-owner personal subs lose access; owner (if any) keeps their
+//     subscription row. Reasserts ownership control after an org
+//     takeover.
+//   - open device: no subscriber wipe. "open" is super-admin's
+//     declaration that this device is explicitly shared/public, so
+//     org changes shouldn't kick anyone off.
+//
+// Also used by super-admin transferDeviceToOrg/User helpers — same
+// wipe semantics apply to intentional moves, matching the spec.
+//
+// NOT transactional across all deletes — on partial failure, caller
+// can retry. Firestore limit of 500 ops/batch caps us at ~250
+// subscriber-pairs per org-detach; realistically 5-20 subs.
 export async function removeDeviceFromOrg(orgId, deviceCode) {
+  // Step 1: delete the org-attachment doc (always).
   await deleteDoc(doc(db, "orgDevices", orgId, "devices", deviceCode));
+
+  // Step 2: inspect the device's accessMode. If "open", we're done —
+  // personal subscribers all stay. Falls back to "invite" when unset
+  // (matches Subscribe.jsx default — safer, respects owner intent).
+  const catSnap = await getDoc(doc(db, "deviceCatalog", deviceCode));
+  if (!catSnap.exists()) return;
+  const cat = catSnap.data();
+  const accessMode = cat.accessMode || "invite";
+  if (accessMode === "open") return;
+
+  // Step 3: private device → wipe non-owner personal subs.
+  const ownerUid = cat.ownerUid || null;
+  const subsSnap = await getDocs(collection(db, "deviceSubscribers", deviceCode, "subscribers"));
+  if (subsSnap.empty) return;
+
+  const batch = writeBatch(db);
+  let batchedCount = 0;
+  for (const subDoc of subsSnap.docs) {
+    const subUid = subDoc.id;
+    if (ownerUid && subUid === ownerUid) continue;   // Owner keeps access
+    batch.delete(doc(db, "subscriptions", subUid, "devices", deviceCode));
+    batch.delete(doc(db, "deviceSubscribers", deviceCode, "subscribers", subUid));
+    batchedCount += 2;
+  }
+  // deviceCatalog.subscriberCount: not updated here. It's
+  // informational and stays in-sync naturally via subscribe/unsubscribe
+  // paths; worth correcting in a later cleanup pass if drift matters.
+  if (batchedCount > 0) await batch.commit();
+}
+
+// Pre-flight helper for the confirm dialog. Returns counts the UI can
+// show so org admin sees exactly what happens before clicking Remove.
+//
+// Returns:
+//   {
+//     ownerInfo: { uid, name, email } | null,
+//     personalSubCount: N,    // total subs via subscriptions/<uid>/devices/<code>
+//     nonOwnerSubCount: N,    // subs excluding owner (the ones that'd be wiped)
+//     accessMode: "invite" | "pin" | "open",
+//     willWipe: bool,         // false iff accessMode === "open"
+//   }
+export async function getRemoveFromOrgImpact(orgId, deviceCode) {
+  const catSnap = await getDoc(doc(db, "deviceCatalog", deviceCode));
+  if (!catSnap.exists()) {
+    return { ownerInfo: null, personalSubCount: 0, nonOwnerSubCount: 0, accessMode: "invite", willWipe: true };
+  }
+  const cat = catSnap.data();
+  const accessMode = cat.accessMode || "invite";
+  const ownerUid = cat.ownerUid || null;
+
+  let ownerInfo = null;
+  if (ownerUid) {
+    try {
+      const u = await getDoc(doc(db, "users", ownerUid));
+      if (u.exists()) {
+        const d = u.data();
+        ownerInfo = { uid: ownerUid, name: d.displayName || null, email: d.email || null };
+      } else {
+        ownerInfo = { uid: ownerUid, name: null, email: null };
+      }
+    } catch { ownerInfo = { uid: ownerUid, name: null, email: null }; }
+  }
+
+  const subsSnap = await getDocs(collection(db, "deviceSubscribers", deviceCode, "subscribers"));
+  const personalSubCount = subsSnap.size;
+  const nonOwnerSubCount = ownerUid
+    ? subsSnap.docs.filter((d) => d.id !== ownerUid).length
+    : personalSubCount;
+
+  return {
+    ownerInfo,
+    personalSubCount,
+    nonOwnerSubCount,
+    accessMode,
+    willWipe: accessMode !== "open",
+  };
 }
 
 export async function isDeviceInOrg(orgId, deviceCode) {
   const snap = await getDoc(doc(db, "orgDevices", orgId, "devices", deviceCode));
   return snap.exists();
+}
+
+// Find which org (if any) a device is currently attached to. Scans every
+// org's orgDevices subcollection — at current fleet scale (handful of
+// orgs) this is cheap. Returns { orgId, orgName } for the first match
+// found, or null if the device is attached to no org.
+//
+// Used by addDeviceToOrgGuarded + the Subscribe flow to enforce that a
+// device belongs to exactly ONE org at a time. This replaces the
+// silent-dual-attachment bug where scanning a QR for a device already
+// in org A added it to org B too, leaving the device in both orgs'
+// device lists and breaking the Admin > Devices Organisation filter
+// (deviceOrgMap couldn't decide which org to point to).
+export async function findDeviceOrgAttachment(deviceCode) {
+  const orgs = await getAllOrgs();
+  for (const o of orgs) {
+    const inOrg = await isDeviceInOrg(o.orgId, deviceCode);
+    if (inOrg) return { orgId: o.orgId, orgName: o.name || o.orgId };
+  }
+  return null;
+}
+
+// Safer variant of addDeviceToOrg — checks first that the device is
+// not already attached to any OTHER org. Returns { ok: true } on
+// success or { ok: false, reason: "...", currentOrg: {...} } on refusal.
+// Callers (Subscribe.jsx, super-admin UIs that aren't explicitly
+// transferring) should use this instead of raw addDeviceToOrg.
+//
+// Super-admin transfer flows use transferDeviceToOrg below, which
+// atomically removes-from-old + adds-to-new.
+export async function addDeviceToOrgGuarded(orgId, deviceCode, deviceName, addedByUid) {
+  const current = await findDeviceOrgAttachment(deviceCode);
+  if (current && current.orgId !== orgId) {
+    return {
+      ok: false,
+      reason: "already_in_other_org",
+      currentOrg: current,
+    };
+  }
+  await addDeviceToOrg(orgId, deviceCode, deviceName, addedByUid);
+  return { ok: true };
+}
+
+// Super-admin-only: move a device from one org to another. Removes the
+// old-org attachment first, then adds the new. Falls back to a simple
+// add if the device is currently unattached. Not transactional — a
+// failure between the two operations leaves the device unattached;
+// super-admin can retry.
+//
+// Pass newOrgId = null to RELEASE from org entirely (device becomes
+// unattached, available for individual subscription or re-assignment).
+export async function transferDeviceToOrg(deviceCode, newOrgId, deviceName, superAdminUid) {
+  const current = await findDeviceOrgAttachment(deviceCode);
+  if (current) {
+    await removeDeviceFromOrg(current.orgId, deviceCode);
+  }
+  if (newOrgId) {
+    await addDeviceToOrg(newOrgId, deviceCode, deviceName, superAdminUid);
+  }
+  return { ok: true, previousOrg: current || null, newOrg: newOrgId };
+}
+
+// Super-admin-only: transfer a device's ownership to an INDIVIDUAL user
+// (the mirror of transferDeviceToOrg). Removes any existing org
+// attachment, sets the user as the sole owner on deviceCatalog, and
+// creates their subscription docs so the device appears on their
+// dashboard. Pass newOwnerUid = null to just release (clear ownership
+// + org attachment).
+//
+// Scope: picker in Owner modal under "Individuals" section. Picking an
+// org puts the device into orgDevices (via transferDeviceToOrg); picking
+// an individual puts ownerUid on the catalog. Mutually exclusive — one
+// device has at most one path at a time. If called on a device that was
+// org-attached, the org attachment is cleared first.
+export async function transferDeviceToUser(deviceCode, newOwnerUid, deviceName, superAdminUid) {
+  // Clear any existing org attachment first — a device can't
+  // simultaneously be org-attached AND individual-owned.
+  const currentOrg = await findDeviceOrgAttachment(deviceCode);
+  if (currentOrg) {
+    await removeDeviceFromOrg(currentOrg.orgId, deviceCode);
+  }
+
+  // Clear previous individual owner's subscription (if any) — the new
+  // owner replaces them. Previous owner loses the device from their
+  // dashboard; by design per the "one owner at a time" rule.
+  const existing = await getDevice(deviceCode);
+  const previousOwnerUid = existing?.ownerUid || null;
+  if (previousOwnerUid && previousOwnerUid !== newOwnerUid) {
+    try {
+      await deleteDoc(doc(db, "subscriptions", previousOwnerUid, "devices", deviceCode));
+      await deleteDoc(doc(db, "deviceSubscribers", deviceCode, "subscribers", previousOwnerUid));
+    } catch { /* ignore if already gone */ }
+  }
+
+  if (newOwnerUid) {
+    // Reuse subscribeToDevice to create the subscription pair + flip
+    // ownerUid in the catalog. isSuperAdmin=false so ownership actually
+    // sticks (superadmin would be forced to isOwner=false otherwise).
+    await subscribeToDevice(newOwnerUid, deviceCode, deviceName, true, false);
+  } else {
+    // Pure release: just null out ownerUid on the catalog.
+    await updateDoc(doc(db, "deviceCatalog", deviceCode), {
+      ownerUid: null,
+    });
+  }
+
+  return {
+    ok: true,
+    previousOrg: currentOrg || null,
+    previousOwnerUid,
+    newOwnerUid,
+  };
 }
 
 // ── Device Catalog ──
@@ -749,4 +967,108 @@ export async function getTankerDeliveriesForDevice(ownerScope, scopeId, deviceCo
   // Ascending by time — Recharts references lay out best in order.
   results.sort((a, b) => a.deliveredAt - b.deliveredAt);
   return results;
+}
+
+// ─── Telegram notifications ─────────────────────────────────────────────
+// Three-level access control:
+//   L1  Super-admin grants capability on orgs/<orgId>.telegramNotifyEnabled
+//       OR users/<uid>.telegramNotifyEnabled (individuals only)
+//   L2  Org admin / individual ticks per-device
+//       deviceCatalog/<code>.telegramNotifyEnabled
+//   L3  Alerts fire when the device's existing alertLowPct / alertHighPct
+//       thresholds (deviceCatalog) are crossed — no separate threshold
+//
+// Bot ownership: platform default; super-admin can set
+// orgs/<orgId>.telegramBotToken (or users/<uid>.telegramBotToken) to
+// override with a custom bot per customer. Token stored in Firestore
+// doc — never exposed to client via claims; only super-admin page
+// reads/writes it, display is masked in the UI.
+//
+// Hard caps (enforced server-side, no UI):
+//   - 5 subscribers max per org / per individual (webhook rejects 6th)
+//   - 500 trigger events per org per day (dispatcher drops silently
+//     after cap; reset at IST midnight)
+//   - 15-min cooldown per (device, alertType)
+//   - state-based re-arm: fire once on downward cross, re-arm when
+//     tank rises back above threshold
+
+// Super-admin only. Enable/disable Telegram feature for a specific org.
+// When false (or unset), `/org/notifications` route is hidden and no
+// Telegram alerts fire for any device in the org.
+export async function setOrgTelegramEnabled(orgId, enabled) {
+  await updateDoc(doc(db, "orgs", orgId), {
+    telegramNotifyEnabled: !!enabled,
+  });
+}
+
+// Super-admin only. Set a custom bot token for an org (overrides the
+// platform default). Pass empty string / null to clear and fall back to
+// default. Token is written as-is — super-admin is the only role that
+// can read orgs/<orgId> in full, so the raw token never reaches org
+// admin or members via a direct doc fetch.
+export async function setOrgTelegramBotToken(orgId, token) {
+  await updateDoc(doc(db, "orgs", orgId), {
+    telegramBotToken: token ? String(token).trim() : null,
+  });
+}
+
+// Super-admin only. Same pair for individual users (role==="individual").
+// Org members / orgAdmins DO NOT use these fields — they inherit from
+// their org via setOrgTelegramEnabled. Only individuals need a
+// user-row toggle because they have no org.
+export async function setUserTelegramEnabled(uid, enabled) {
+  await updateDoc(doc(db, "users", uid), {
+    telegramNotifyEnabled: !!enabled,
+  });
+}
+export async function setUserTelegramBotToken(uid, token) {
+  await updateDoc(doc(db, "users", uid), {
+    telegramBotToken: token ? String(token).trim() : null,
+  });
+}
+
+// Org admin / individual: per-device opt-in for Telegram. Single bool
+// (no separate Low/High). Alerts fire when existing
+// alertLowPct/alertHighPct thresholds trip (if those aren't set, no
+// alerts). deviceCatalog write — same Firestore rules path as warranty.
+export async function setDeviceTelegramEnabled(deviceCode, enabled) {
+  await updateDoc(doc(db, "deviceCatalog", deviceCode), {
+    telegramNotifyEnabled: !!enabled,
+  });
+}
+
+// List current subscribers for a given scope. Used on the admin
+// notifications page (super-admin view all) and on /org/notifications
+// and /profile/notifications (owner-scope view).
+//
+// scope = "org" | "user"
+// scopeId = orgId | uid
+//
+// Returns [{ chatId, telegramFirstName, telegramUsername, subscribedAt, ... }]
+export async function getTelegramSubscribers(scope, scopeId) {
+  if (!scope || !scopeId) return [];
+  const q = query(
+    collection(db, "telegramSubscribers"),
+    where("scope", "==", scope),
+    where("scopeId", "==", scopeId),
+  );
+  const snap = await getDocs(q);
+  return snap.docs.map((d) => ({ chatId: d.id, ...d.data() }));
+}
+
+// Count subscribers for a scope. Used by the webhook to enforce the
+// 5-subscriber cap WITHOUT loading all docs when just a count is needed.
+// Firestore doesn't have a free count(), but at 5-doc max per scope
+// the regular getDocs is fine.
+export async function countTelegramSubscribers(scope, scopeId) {
+  const subs = await getTelegramSubscribers(scope, scopeId);
+  return subs.length;
+}
+
+// Org admin / individual (or super-admin): remove a subscriber. Silent
+// to the subscriber per design — they just stop receiving alerts, no
+// bot message explaining why. If re-added they'll start receiving
+// again normally.
+export async function removeTelegramSubscriber(chatId) {
+  await deleteDoc(doc(db, "telegramSubscribers", String(chatId)));
 }

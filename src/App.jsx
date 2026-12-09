@@ -13,12 +13,14 @@ import Kiosk from "./pages/Kiosk";
 import Subscribe from "./pages/Subscribe";
 import Tankers from "./pages/Tankers";
 import Profile from "./pages/Profile";
+import ProfileNotifications from "./pages/ProfileNotifications";
 import JoinOrg from "./pages/JoinOrg";
 import PendingApproval from "./pages/PendingApproval";
 import AdminDashboard from "./pages/Admin/AdminDashboard";
 import AdminDevices from "./pages/Admin/AdminDevices";
 import AdminFirmware from "./pages/Admin/AdminFirmware";
 import AdminNotifications from "./pages/Admin/AdminNotifications";
+import AdminNotificationsTelegram from "./pages/Admin/AdminNotificationsTelegram";
 import AdminUsers from "./pages/Admin/AdminUsers";
 import AdminOrgs from "./pages/Admin/AdminOrgs";
 import AdminPlans from "./pages/Admin/AdminPlans";
@@ -26,6 +28,7 @@ import OrgDashboard from "./pages/Org/OrgDashboard";
 import OrgMembers from "./pages/Org/OrgMembers";
 import OrgGroups from "./pages/Org/OrgGroups";
 import OrgInvite from "./pages/Org/OrgInvite";
+import OrgNotifications from "./pages/Org/OrgNotifications";
 import NotificationListener from "./components/NotificationListener";
 
 // Redirect superadmin to /admin, others to /dashboard
@@ -78,6 +81,11 @@ export default function App() {
             <Route path="/subscribe" element={<Subscribe />} />
             <Route path="/tankers" element={<Tankers />} />
             <Route path="/profile" element={<Profile />} />
+            {/* Individual-user Telegram alerts page. Access gate on the
+                page itself: shows "not enabled" message when the user's
+                telegramNotifyEnabled flag is false. Allows all signed-in
+                users to hit the URL so super-admin can preview. */}
+            <Route path="/profile/notifications" element={<ProfileNotifications />} />
 
             {/* Admin routes */}
             <Route path="/admin" element={<ProtectedRoute roles={["superadmin"]}><AdminDashboard /></ProtectedRoute>} />
@@ -87,12 +95,16 @@ export default function App() {
             <Route path="/admin/plans" element={<ProtectedRoute roles={["superadmin"]}><AdminPlans /></ProtectedRoute>} />
             <Route path="/admin/firmware" element={<ProtectedRoute roles={["superadmin"]}><AdminFirmware /></ProtectedRoute>} />
             <Route path="/admin/notifications" element={<ProtectedRoute roles={["superadmin"]}><AdminNotifications /></ProtectedRoute>} />
+            <Route path="/admin/notifications/telegram" element={<ProtectedRoute roles={["superadmin"]}><AdminNotificationsTelegram /></ProtectedRoute>} />
 
             {/* Org routes */}
             <Route path="/org" element={<ProtectedRoute roles={["orgAdmin"]}><OrgDashboard /></ProtectedRoute>} />
             <Route path="/org/members" element={<ProtectedRoute roles={["orgAdmin"]}><OrgMembers /></ProtectedRoute>} />
             <Route path="/org/groups" element={<ProtectedRoute roles={["orgAdmin"]}><OrgGroups /></ProtectedRoute>} />
             <Route path="/org/invite" element={<ProtectedRoute roles={["orgAdmin"]}><OrgInvite /></ProtectedRoute>} />
+            {/* Org-admin Telegram alerts page. Super-admin gate inside
+                the page itself (checks org.telegramNotifyEnabled). */}
+            <Route path="/org/notifications" element={<ProtectedRoute roles={["orgAdmin"]}><OrgNotifications /></ProtectedRoute>} />
           </Route>
 
           {/* Kiosk mode — full-screen wall display, no AppLayout so

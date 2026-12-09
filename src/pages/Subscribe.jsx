@@ -4,7 +4,8 @@ import { useAuth } from "../context/AuthContext";
 import {
   getDevice, isSubscribed, subscribeToDevice, getDeviceSubscribers,
   getOrgGroups, updateOrgGroup, validateDeviceInvite,
-  addDeviceToOrg, isDeviceInOrg,
+  addDeviceToOrg, addDeviceToOrgGuarded, isDeviceInOrg,
+  findDeviceOrgAttachment,
 } from "../firebase/db";
 
 export default function Subscribe() {
@@ -63,13 +64,38 @@ export default function Subscribe() {
         if (already) { setError("You are already subscribed to this device"); setLoading(false); return; }
       }
 
+      // SINGLE-ORG ENFORCEMENT (super-admin bypasses — they use the
+      // transfer flow on Admin > Devices instead). If this device is
+      // already attached to ANOTHER org, no one from a different org
+      // can add it, and no individual can claim it either. Message
+      // deliberately does NOT name the current org (privacy — a
+      // stranger shouldn't learn which other customer holds this
+      // device code). Previously this check didn't exist: scanning a
+      // QR for a VTP-owned device from a Swagat admin silently added
+      // it to Swagat too, leaving the device in both orgs' lists and
+      // breaking the Admin > Devices filter.
+      if (!isSuperAdmin) {
+        const otherOrg = await findDeviceOrgAttachment(code.trim());
+        if (otherOrg && (!isOrg || otherOrg.orgId !== orgId)) {
+          setError("This device is already assigned to another organisation. Please contact SenseFlow support to have it transferred.");
+          setLoading(false);
+          return;
+        }
+      }
+
       const subs = await getDeviceSubscribers(code.trim());
       setSubscribers(subs);
       setDeviceInfo(device);
 
-      // Check access restrictions (skip for superadmin and first subscriber)
+      // Check access restrictions (skip for superadmin and first subscriber).
+      //
+      // Default access mode changed from "open" to "invite" — previously any
+      // stranger with the device code could add themselves. Now the device
+      // owner must explicitly share an invite link. Existing devices with
+      // an explicit accessMode of "open" keep their existing behavior; only
+      // devices with NO accessMode field set inherit the new safer default.
       if (!isSuperAdmin && subs.length > 0) {
-        const accessMode = device.accessMode || "open";
+        const accessMode = device.accessMode || "invite";
 
         // Check max subscribers
         const maxSub = device.maxSubscribers || 20;
@@ -118,7 +144,16 @@ export default function Subscribe() {
       //                 member sees it automatically, no personal subscribe.
       //   INDIVIDUAL  → per-user subscription (unchanged behavior).
       if (isOrg && orgId && isOrgAdmin) {
-        await addDeviceToOrg(orgId, code.trim(), deviceName, user.uid);
+        // Guarded write — refuses if the device is already attached to
+        // a different org. Defense-in-depth: handleLookup checks this
+        // too, but a stale deviceInfo (user kept the page open for a
+        // while) could race past that check. The DB helper re-verifies.
+        const result = await addDeviceToOrgGuarded(orgId, code.trim(), deviceName, user.uid);
+        if (!result.ok) {
+          setError("This device is already assigned to another organisation. Please contact SenseFlow support to have it transferred.");
+          setLoading(false);
+          return;
+        }
 
         // Optional: also attach to a wing/group if picked
         if (selectedGroup) {

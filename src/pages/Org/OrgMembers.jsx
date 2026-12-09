@@ -3,6 +3,7 @@ import { useAuth } from "../../context/AuthContext";
 import {
   getOrgMembers, addOrgMember, removeOrgMember,
   approveOrgMember, rejectOrgMember, updateUserDoc,
+  updateOrgMemberRole,
 } from "../../firebase/db";
 import { registerWithEmail } from "../../firebase/auth";
 
@@ -46,7 +47,11 @@ export default function OrgMembers() {
     setError("");
     try {
       const newUser = await registerWithEmail(newEmail, newPassword, newName);
-      await updateUserDoc(newUser.uid, { role: "orgMember", orgId, orgName: userData?.orgName });
+      // Mirror membership role into the user doc. "admin" in the picker
+      // must grant the full orgAdmin role, else the Organisation tab
+      // gate rejects them even though the Members list says admin.
+      const userRole = newRole === "admin" ? "orgAdmin" : "orgMember";
+      await updateUserDoc(newUser.uid, { role: userRole, orgId, orgName: userData?.orgName });
       // Admin-added members skip the approval queue — they're
       // immediately active. Denormalise displayName + email so the
       // list can render without cross-user reads.
@@ -84,6 +89,21 @@ export default function OrgMembers() {
     } catch (e) {
       console.error("Reject failed:", e);
       alert("Failed to reject — try again");
+    }
+  }
+
+  // Promote/demote existing member. Self is blocked at the UI layer too
+  // (no dropdown rendered), but we guard here so stray calls can't
+  // accidentally demote the only admin into a locked-out org.
+  async function handleMemberRoleChange(uid, newMembershipRole) {
+    if (uid === user.uid) return;
+    const newUserRole = newMembershipRole === "admin" ? "orgAdmin" : "orgMember";
+    try {
+      await updateOrgMemberRole(orgId, uid, newMembershipRole, newUserRole);
+      await load();
+    } catch (e) {
+      console.error("Role change failed:", e);
+      alert("Failed to change role — try again");
     }
   }
 
@@ -232,9 +252,20 @@ export default function OrgMembers() {
             <div>
               <p className="font-semibold text-sm text-gray-900">{m.displayName || "Unknown"}</p>
               <p className="text-xs text-gray-500">{m.email || m.uid.substring(0, 16) + "..."}</p>
-              <span className={`text-xs px-2 py-0.5 rounded-full ${
-                m.role === "admin" ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600"
-              }`}>{m.role}</span>
+              {m.uid === user.uid ? (
+                <span className={`text-xs px-2 py-0.5 rounded-full ${
+                  m.role === "admin" ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600"
+                }`}>{m.role}</span>
+              ) : (
+                <select
+                  value={m.role === "admin" ? "admin" : "viewer"}
+                  onChange={(e) => handleMemberRoleChange(m.uid, e.target.value)}
+                  className="text-xs border border-gray-200 rounded px-2 py-0.5 focus:outline-none bg-white mt-0.5"
+                >
+                  <option value="viewer">viewer</option>
+                  <option value="admin">admin</option>
+                </select>
+              )}
             </div>
             {m.uid !== user.uid && (
               <button onClick={() => handleRemove(m.uid, m.displayName || m.email)} className="text-xs text-red-500 hover:text-red-700">Remove</button>

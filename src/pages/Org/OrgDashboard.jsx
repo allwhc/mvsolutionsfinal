@@ -134,6 +134,25 @@ export default function OrgDashboard() {
             </div>
           </div>
         </Link>
+
+        {/* Telegram alerts tile — always shown, destination page itself
+            handles the "not enabled by super-admin" case so the org admin
+            at least sees how to request the feature. */}
+        <Link to="/org/notifications">
+          <div className="bg-white rounded-xl border border-gray-200 p-5 hover:shadow-md transition-shadow">
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 bg-sky-50 rounded-lg flex items-center justify-center text-sky-600">
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M15 17h5l-1.4-1.4A2 2 0 0118 14.2V11a6 6 0 10-12 0v3.2a2 2 0 01-.6 1.4L4 17h5m6 0a3 3 0 11-6 0" />
+                </svg>
+              </div>
+              <div>
+                <p className="font-semibold text-gray-900">Alerts</p>
+                <p className="text-xs text-gray-500">Telegram notifications</p>
+              </div>
+            </div>
+          </div>
+        </Link>
       </div>
 
       {/* Org info */}
