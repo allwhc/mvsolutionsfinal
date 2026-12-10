@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { httpsCallable } from "firebase/functions";
-import { getAllUsers, updateUserDoc, getUserSubscriptions, getAllPlans, getAllOrgs, removeSubscriber, addOrgMember, createOrg, removeOrgMember, updateOrgMemberRole, getOrgMembersMap, backfillOrgMemberNames } from "../../firebase/db";
+import { getAllUsers, updateUserDoc, getUserSubscriptions, getAllPlans, getAllOrgs, removeSubscriber, addOrgMember, createOrg, removeOrgMember, updateOrgMemberRole, getOrgMembersMap, backfillOrgMemberNames, getOrgDevices } from "../../firebase/db";
 import { createUserAsSuperAdmin } from "../../firebase/auth";
 import { functions } from "../../firebase/config";
 import { useAuth } from "../../context/AuthContext";
@@ -30,7 +30,8 @@ export default function AdminUsers() {
   const [plans, setPlans] = useState([]);
   const [orgsMap, setOrgsMap] = useState({});
   const [orgMembersMap, setOrgMembersMap] = useState({}); // orgId -> [{uid, role, status}]
-  const [deviceCounts, setDeviceCounts] = useState({});
+  const [deviceCounts, setDeviceCounts] = useState({});   // uid -> personal subs count
+  const [orgDeviceCounts, setOrgDeviceCounts] = useState({}); // orgId -> org devices count
   const [loading, setLoading] = useState(true);
   // Which org cards are expanded. Collapsed by default per the design —
   // super-admin usually wants an at-a-glance count, not all the names.
@@ -97,6 +98,20 @@ export default function AdminUsers() {
     const orgIds = orgs.map((o) => o.orgId);
     const memMap = await getOrgMembersMap(orgIds);
     setOrgMembersMap(memMap);
+
+    // Load device count for every org. Members-of-org see the org's
+    // shared device list (not personal subs), so the per-member count
+    // below would always be 0 for them. Showing the shared count on
+    // the org header matches what Dashboard actually renders for them.
+    const orgDevEntries = await Promise.all(
+      orgs.map(async (o) => {
+        try { return [o.orgId, (await getOrgDevices(o.orgId)).length]; }
+        catch { return [o.orgId, 0]; }
+      })
+    );
+    const oDevCounts = {};
+    orgDevEntries.forEach(([id, n]) => { oDevCounts[id] = n; });
+    setOrgDeviceCounts(oDevCounts);
 
     // Load device counts for all users
     const counts = {};
@@ -410,6 +425,12 @@ export default function AdminUsers() {
     const status = getEffectiveStatus(u, orgsMap);
     const isActive = status.active;
     const devCount = deviceCounts[u.uid] || 0;
+    // Org members see devices via the shared org list, not personal
+    // subscriptions — so the personal-sub count is misleading for them.
+    // Only show the count chip when it's genuinely meaningful (individual
+    // or super-admin). Org members get a dash instead; the org header
+    // already shows the shared device count.
+    const showDevCount = !(u.role === "orgAdmin" || u.role === "orgMember");
     const expanded = !!expandedUsers[u.uid];
     return (
       <div className={`rounded-lg border ${isActive ? "border-gray-200 bg-white" : "border-red-200 bg-red-50"}`}>
@@ -436,7 +457,7 @@ export default function AdminUsers() {
             <p className="text-xs text-gray-500 truncate">{u.email}</p>
           </div>
           <div className="text-xs text-gray-400 shrink-0">
-            {devCount} dev{devCount === 1 ? "" : "s"}
+            {showDevCount ? `${devCount} dev${devCount === 1 ? "" : "s"}` : "—"}
           </div>
         </button>
 
@@ -576,6 +597,7 @@ export default function AdminUsers() {
                       {admins.length} admin{admins.length === 1 ? "" : "s"}
                       {" · "}{regular.length} member{regular.length === 1 ? "" : "s"}
                       {pending.length > 0 && <> · <span className="text-amber-700 font-semibold">{pending.length} pending</span></>}
+                      {" · "}<span className="text-gray-600">{orgDeviceCounts[org.orgId] ?? 0} device{(orgDeviceCounts[org.orgId] ?? 0) === 1 ? "" : "s"}</span>
                     </p>
                   </div>
                 </button>
