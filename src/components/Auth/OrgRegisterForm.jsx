@@ -78,7 +78,10 @@ export default function OrgRegisterForm() {
 
       await addOrgMember(orgId, user.uid, {
         role: "admin",
+        status: "active",
         addedBy: user.uid,
+        displayName: name || "",
+        email: email || "",
       });
 
       // Force a full-page navigation instead of react-router navigate().

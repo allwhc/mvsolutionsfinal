@@ -250,7 +250,9 @@ export default function OrgMembers() {
         ) : active.map((m) => (
           <div key={m.uid} className="bg-white rounded-xl border border-gray-200 p-4 flex items-center justify-between">
             <div>
-              <p className="font-semibold text-sm text-gray-900">{m.displayName || "Unknown"}</p>
+              <p className="font-semibold text-sm text-gray-900">
+                {m.displayName || <span className="italic text-gray-400">(name not recorded)</span>}
+              </p>
               <p className="text-xs text-gray-500">{m.email || m.uid.substring(0, 16) + "..."}</p>
               {m.uid === user.uid ? (
                 <span className={`text-xs px-2 py-0.5 rounded-full ${

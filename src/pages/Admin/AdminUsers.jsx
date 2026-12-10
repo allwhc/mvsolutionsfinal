@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import { httpsCallable } from "firebase/functions";
-import { getAllUsers, updateUserDoc, getUserSubscriptions, getAllPlans, getAllOrgs, removeSubscriber, addOrgMember, createOrg, removeOrgMember, updateOrgMemberRole } from "../../firebase/db";
+import { getAllUsers, updateUserDoc, getUserSubscriptions, getAllPlans, getAllOrgs, removeSubscriber, addOrgMember, createOrg, removeOrgMember, updateOrgMemberRole, getOrgMembersMap, backfillOrgMemberNames } from "../../firebase/db";
 import { createUserAsSuperAdmin } from "../../firebase/auth";
 import { functions } from "../../firebase/config";
 import { useAuth } from "../../context/AuthContext";
@@ -29,8 +29,21 @@ export default function AdminUsers() {
   const [users, setUsers] = useState([]);
   const [plans, setPlans] = useState([]);
   const [orgsMap, setOrgsMap] = useState({});
+  const [orgMembersMap, setOrgMembersMap] = useState({}); // orgId -> [{uid, role, status}]
   const [deviceCounts, setDeviceCounts] = useState({});
   const [loading, setLoading] = useState(true);
+  // Which org cards are expanded. Collapsed by default per the design —
+  // super-admin usually wants an at-a-glance count, not all the names.
+  const [expandedOrgs, setExpandedOrgs] = useState({}); // orgId -> bool
+  // Which user cards are expanded in place (showing full controls).
+  const [expandedUsers, setExpandedUsers] = useState({}); // uid -> bool
+
+  // One-click backfill for legacy orgMembers rows that were written
+  // without displayName/email — those show up as "Unknown" on the Org
+  // Members page because that page can't read /users/<uid> for others.
+  // Super-admin runs this once; writes are idempotent so safe to re-run.
+  const [backfilling, setBackfilling] = useState(false);
+  const [backfillResult, setBackfillResult] = useState(null);
   const [selectedUser, setSelectedUser] = useState(null);
   const [userSubs, setUserSubs] = useState([]);
   const [loadingSubs, setLoadingSubs] = useState(false);
@@ -77,6 +90,13 @@ export default function AdminUsers() {
     setOrgsMap(oMap);
     setUsers(u);
     setPlans(p);
+
+    // Load membership records for every org in one parallel pass. Lets
+    // us classify each user as org-Admin / org-Member / Pending without
+    // extra reads per expand. 5-6 orgs → 5-6 Firestore calls, negligible.
+    const orgIds = orgs.map((o) => o.orgId);
+    const memMap = await getOrgMembersMap(orgIds);
+    setOrgMembersMap(memMap);
 
     // Load device counts for all users
     const counts = {};
@@ -173,11 +193,17 @@ export default function AdminUsers() {
         orgId,
         orgName,
       });
-      // Add to org member list (harmless if already there).
+      // Add to org member list (harmless if already there). Denormalise
+      // displayName + email so the Org Members page renders the row
+      // correctly — that page can't read /users/<uid> for other members
+      // due to Firestore rules, so it depends entirely on these fields.
       try {
         await addOrgMember(orgId, rolePickTarget.uid, {
           role: rolePickNewRole === "orgAdmin" ? "admin" : "member",
+          status: "active",
           addedBy: rolePickTarget.uid,
+          displayName: rolePickTarget.displayName || "",
+          email: rolePickTarget.email || "",
         });
       } catch { /* no-op if already a member */ }
       setRolePickTarget(null);
@@ -293,6 +319,23 @@ export default function AdminUsers() {
     setLoadingSubs(false);
   }
 
+  async function handleBackfillNames() {
+    setBackfilling(true);
+    setBackfillResult(null);
+    try {
+      const usersByUid = {};
+      users.forEach((u) => { usersByUid[u.uid] = u; });
+      const orgIds = Object.keys(orgsMap);
+      const result = await backfillOrgMemberNames(orgIds, usersByUid);
+      setBackfillResult(result);
+      if (result.patched > 0) await load(); // refresh memberships to reflect patched names
+    } catch (e) {
+      setBackfillResult({ error: e.message || "Backfill failed" });
+    } finally {
+      setBackfilling(false);
+    }
+  }
+
   if (loading) {
     return <div className="flex justify-center py-10"><div className="animate-spin rounded-full h-8 w-8 border-b-2 border-blue-600"></div></div>;
   }
@@ -300,104 +343,318 @@ export default function AdminUsers() {
   const orgsList = Object.values(orgsMap).sort((a, b) => (a.name || "").localeCompare(b.name || ""));
   const needsOrgForNewRole = (newRole === "orgAdmin" || newRole === "orgMember");
 
+  // ─── Group users for the new per-org layout ─────────────────────────
+  // A user belongs to an org if their user doc has orgId set. Within an
+  // org they're sub-grouped by MEMBERSHIP role (admin/viewer/pending),
+  // NOT by user-doc role — the Members page writes membership, and the
+  // membership record is what the Org Members list reads. Super-admin
+  // seeing the same groupings keeps everyone's mental model aligned.
+  const usersByUid = {};
+  users.forEach((u) => { usersByUid[u.uid] = u; });
+
+  const indivUsers = users
+    .filter((u) => u.role === "individual")
+    .sort((a, b) => (a.displayName || a.email || "").localeCompare(b.displayName || b.email || ""));
+
+  const superAdmins = users
+    .filter((u) => u.role === "superadmin")
+    .sort((a, b) => (a.displayName || a.email || "").localeCompare(b.displayName || b.email || ""));
+
+  // Build per-org buckets from the membership records. Attach the full
+  // user doc so each UserCard has everything it needs.
+  const orgsBuckets = orgsList.map((o) => {
+    const members = orgMembersMap[o.orgId] || [];
+    const admins  = [];
+    const regular = [];
+    const pending = [];
+    members.forEach((m) => {
+      const u = usersByUid[m.uid];
+      if (!u) return; // stale membership (user deleted) — skip
+      const row = { user: u, membership: m };
+      if ((m.status || "active") === "pending") pending.push(row);
+      else if (m.role === "admin") admins.push(row);
+      else regular.push(row);
+    });
+    const sortFn = (a, b) =>
+      (a.user.displayName || a.user.email || "").localeCompare(b.user.displayName || b.user.email || "");
+    admins.sort(sortFn); regular.sort(sortFn); pending.sort(sortFn);
+    return { org: o, admins, regular, pending };
+  });
+
+  // Users with role orgAdmin/orgMember but no matching membership record
+  // (data drift). Surface them at the bottom of their org as "unlinked"
+  // so super-admin can see + fix. Not shown as a separate section — it's
+  // an error state, not a workflow.
+  const linkedUids = new Set();
+  orgsBuckets.forEach((b) => {
+    b.admins.forEach((r) => linkedUids.add(r.user.uid));
+    b.regular.forEach((r) => linkedUids.add(r.user.uid));
+    b.pending.forEach((r) => linkedUids.add(r.user.uid));
+  });
+  const orphans = users.filter((u) =>
+    (u.role === "orgAdmin" || u.role === "orgMember") &&
+    u.orgId && !linkedUids.has(u.uid)
+  );
+
+  function toggleOrg(orgId) {
+    setExpandedOrgs((prev) => ({ ...prev, [orgId]: !prev[orgId] }));
+  }
+  function toggleUser(uid) {
+    setExpandedUsers((prev) => ({ ...prev, [uid]: !prev[uid] }));
+  }
+
+  // One-line summary row for each user — click to expand full controls.
+  // Compact so many fit in one view, no horizontal cramping inside org
+  // sub-groups.
+  function UserRow({ u, membershipRole }) {
+    const status = getEffectiveStatus(u, orgsMap);
+    const isActive = status.active;
+    const devCount = deviceCounts[u.uid] || 0;
+    const expanded = !!expandedUsers[u.uid];
+    return (
+      <div className={`rounded-lg border ${isActive ? "border-gray-200 bg-white" : "border-red-200 bg-red-50"}`}>
+        <button
+          type="button"
+          onClick={() => toggleUser(u.uid)}
+          className="w-full flex items-center gap-3 p-3 text-left hover:bg-gray-50 rounded-lg"
+        >
+          <svg className={`w-4 h-4 text-gray-400 transition-transform ${expanded ? "rotate-90" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+          </svg>
+          <div className="flex-1 min-w-0">
+            <div className="flex items-center gap-2 flex-wrap">
+              <span className="font-semibold text-sm text-gray-900 truncate">{u.displayName || "—"}</span>
+              {membershipRole && (
+                <span className={`text-[10px] px-1.5 py-0.5 rounded-full ${
+                  membershipRole === "admin" ? "bg-blue-100 text-blue-700" :
+                  membershipRole === "pending" ? "bg-amber-100 text-amber-700" :
+                  "bg-gray-100 text-gray-600"
+                }`}>{membershipRole}</span>
+              )}
+              {!isActive && <span className="text-[10px] bg-red-100 text-red-600 px-1.5 py-0.5 rounded-full">{status.reason}</span>}
+            </div>
+            <p className="text-xs text-gray-500 truncate">{u.email}</p>
+          </div>
+          <div className="text-xs text-gray-400 shrink-0">
+            {devCount} dev{devCount === 1 ? "" : "s"}
+          </div>
+        </button>
+
+        {expanded && (
+          <div className="px-3 pb-3 border-t border-gray-100 pt-3 space-y-3">
+            {/* Role + Plan */}
+            <div className="flex flex-wrap gap-2 items-center">
+              <label className="text-xs text-gray-500">Role</label>
+              <select
+                value={u.role}
+                onChange={(e) => handleRoleChange(u, e.target.value)}
+                className="text-xs border border-gray-200 rounded px-2 py-1 focus:outline-none"
+              >
+                {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
+              </select>
+
+              <label className="text-xs text-gray-500 ml-2">Plan</label>
+              <select
+                value={u.planId || "basic"}
+                onChange={(e) => handlePlanChange(u.uid, e.target.value)}
+                className="text-xs border border-gray-200 rounded px-2 py-1 focus:outline-none"
+              >
+                <option value="basic">Basic</option>
+                {plans.map((p) => <option key={p.planId} value={p.planId}>{p.name}</option>)}
+              </select>
+            </div>
+
+            {/* Subscription + status */}
+            <div className="flex flex-wrap gap-2 items-center">
+              <label className="text-xs text-gray-500">Expires</label>
+              <input
+                type="date"
+                value={u.subscriptionEnd || ""}
+                onChange={(e) => handleSetSubscriptionEnd(u.uid, e.target.value)}
+                className="px-2 py-1 border border-gray-200 rounded text-xs focus:outline-none"
+              />
+            </div>
+
+            {/* Actions */}
+            <div className="flex flex-wrap gap-2 pt-2 border-t border-gray-100">
+              <button
+                onClick={() => viewSubscriptions(u)}
+                className="px-3 py-1 bg-blue-50 text-blue-600 rounded text-xs hover:bg-blue-100"
+              >
+                View Devices
+              </button>
+              <button
+                onClick={() => handleToggleActive(u.uid, u.isActive)}
+                className={`px-3 py-1 rounded text-xs ${
+                  u.isActive !== false
+                    ? "bg-red-50 text-red-600 hover:bg-red-100"
+                    : "bg-green-50 text-green-600 hover:bg-green-100"
+                }`}
+              >
+                {u.isActive !== false ? "Deactivate" : "Reactivate"}
+              </button>
+              {u.uid !== currentUser?.uid && u.role !== "superadmin" && (
+                <button
+                  onClick={() => { setDeleteTarget(u); setDeleteConfirmText(""); setDeleteError(""); }}
+                  className="px-3 py-1 rounded text-xs bg-red-600 text-white hover:bg-red-700"
+                  title="Permanently delete this user and all their data"
+                >
+                  Delete
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div>
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex items-center justify-between mb-2">
         <h1 className="text-2xl font-bold text-gray-900">Users ({users.length})</h1>
-        <button
-          onClick={() => { resetCreateForm(); setShowCreate(true); }}
-          className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700"
-        >
-          + Create User
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={handleBackfillNames}
+            disabled={backfilling}
+            className="bg-slate-100 text-slate-700 px-3 py-2 rounded-lg text-xs font-medium hover:bg-slate-200 disabled:opacity-50"
+            title="Patch legacy orgMembers rows that have no displayName/email (shows as 'Unknown')"
+          >
+            {backfilling ? "Backfilling…" : "Fix Unknown names"}
+          </button>
+          <button
+            onClick={() => { resetCreateForm(); setShowCreate(true); }}
+            className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700"
+          >
+            + Create User
+          </button>
+        </div>
       </div>
+      {backfillResult && (
+        <div className={`mb-4 text-xs px-3 py-2 rounded-lg border ${
+          backfillResult.error
+            ? "bg-red-50 border-red-200 text-red-700"
+            : backfillResult.patched > 0
+              ? "bg-green-50 border-green-200 text-green-800"
+              : "bg-gray-50 border-gray-200 text-gray-600"
+        }`}>
+          {backfillResult.error
+            ? `Backfill failed: ${backfillResult.error}`
+            : backfillResult.patched > 0
+              ? `Patched ${backfillResult.patched} member record${backfillResult.patched === 1 ? "" : "s"} (scanned ${backfillResult.scanned}, skipped ${backfillResult.skipped}${backfillResult.missingUser ? `, ${backfillResult.missingUser} with no matching user doc` : ""}).`
+              : `Nothing to patch (scanned ${backfillResult.scanned}, all already had names${backfillResult.missingUser ? `; ${backfillResult.missingUser} orphaned` : ""}).`}
+        </div>
+      )}
 
-      <div className="space-y-3">
-        {users.map((u) => {
-          const status = getEffectiveStatus(u, orgsMap);
-          const isActive = status.active;
-          const devCount = deviceCounts[u.uid] || 0;
-          return (
-            <div key={u.uid} className={`bg-white rounded-xl border p-4 ${isActive ? "border-gray-200" : "border-red-200 bg-red-50"}`}>
-              <div className="flex items-start justify-between">
-                <div className="flex-1">
-                  <div className="flex items-center gap-2">
-                    <p className="font-semibold text-sm text-gray-900">{u.displayName || "—"}</p>
-                    {!isActive && <span className="text-xs bg-red-100 text-red-600 px-2 py-0.5 rounded-full">{status.reason}</span>}
-                    {isActive && <span className="text-xs bg-green-100 text-green-600 px-2 py-0.5 rounded-full">Active</span>}
+      {/* ─── ORGANISATIONS ─────────────────────────────────────────── */}
+      <section className="mb-6">
+        <h2 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+          Organisations ({orgsBuckets.length})
+        </h2>
+        <div className="space-y-2">
+          {orgsBuckets.length === 0 ? (
+            <p className="text-sm text-gray-400 py-4">No organisations.</p>
+          ) : orgsBuckets.map(({ org, admins, regular, pending }) => {
+            const expanded = !!expandedOrgs[org.orgId];
+            const isOrgActive = org.isActive !== false;
+            return (
+              <div key={org.orgId} className={`rounded-xl border ${isOrgActive ? "border-gray-200 bg-white" : "border-red-200 bg-red-50"}`}>
+                <button
+                  type="button"
+                  onClick={() => toggleOrg(org.orgId)}
+                  className="w-full flex items-center gap-3 p-3 text-left hover:bg-gray-50 rounded-xl"
+                >
+                  <svg className={`w-4 h-4 text-gray-400 transition-transform ${expanded ? "rotate-90" : ""}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5l7 7-7 7" />
+                  </svg>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-semibold text-sm text-gray-900">🏢 {org.name || org.orgId}</span>
+                      {!isOrgActive && <span className="text-[10px] bg-red-100 text-red-600 px-1.5 py-0.5 rounded-full">deactivated</span>}
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      {admins.length} admin{admins.length === 1 ? "" : "s"}
+                      {" · "}{regular.length} member{regular.length === 1 ? "" : "s"}
+                      {pending.length > 0 && <> · <span className="text-amber-700 font-semibold">{pending.length} pending</span></>}
+                    </p>
                   </div>
-                  <p className="text-xs text-gray-500">{u.email}</p>
-                  {u.orgId && <p className="text-xs text-blue-500">Org: {u.orgName || u.orgId}</p>}
-                  <p className="text-xs text-gray-400 mt-1">
-                    Devices: {devCount}
-                    {u.subscriptionEnd ? ` · Expires: ${u.subscriptionEnd}` : ""}
-                  </p>
-                </div>
-
-                <div className="flex flex-col items-end gap-2">
-                  {/* Role */}
-                  <select
-                    value={u.role}
-                    onChange={(e) => handleRoleChange(u, e.target.value)}
-                    className="text-xs border border-gray-200 rounded px-2 py-1 focus:outline-none"
-                  >
-                    {ROLES.map((r) => <option key={r} value={r}>{r}</option>)}
-                  </select>
-
-                  {/* Plan */}
-                  <select
-                    value={u.planId || "basic"}
-                    onChange={(e) => handlePlanChange(u.uid, e.target.value)}
-                    className="text-xs border border-gray-200 rounded px-2 py-1 focus:outline-none"
-                  >
-                    <option value="basic">Basic</option>
-                    {plans.map((p) => <option key={p.planId} value={p.planId}>{p.name}</option>)}
-                  </select>
-                </div>
-              </div>
-
-              {/* Actions */}
-              <div className="flex flex-wrap gap-2 mt-3 pt-3 border-t border-gray-100">
-                <button
-                  onClick={() => viewSubscriptions(u)}
-                  className="px-3 py-1 bg-blue-50 text-blue-600 rounded text-xs hover:bg-blue-100"
-                >
-                  View Devices
                 </button>
-                <button
-                  onClick={() => handleToggleActive(u.uid, u.isActive)}
-                  className={`px-3 py-1 rounded text-xs ${
-                    u.isActive !== false
-                      ? "bg-red-50 text-red-600 hover:bg-red-100"
-                      : "bg-green-50 text-green-600 hover:bg-green-100"
-                  }`}
-                >
-                  {u.isActive !== false ? "Deactivate" : "Reactivate"}
-                </button>
-                <input
-                  type="date"
-                  value={u.subscriptionEnd || ""}
-                  onChange={(e) => handleSetSubscriptionEnd(u.uid, e.target.value)}
-                  className="px-2 py-1 border border-gray-200 rounded text-xs focus:outline-none"
-                  title="Subscription end date"
-                />
-                {/* Permanent delete — Cloud Function wipes Auth + Firestore
-                    + subscriptions in one go. Guarded by type-name confirm
-                    in the modal. Cannot delete self or another superadmin. */}
-                {u.uid !== currentUser?.uid && u.role !== "superadmin" && (
-                  <button
-                    onClick={() => { setDeleteTarget(u); setDeleteConfirmText(""); setDeleteError(""); }}
-                    className="px-3 py-1 rounded text-xs bg-red-600 text-white hover:bg-red-700"
-                    title="Permanently delete this user and all their data"
-                  >
-                    Delete
-                  </button>
+
+                {expanded && (
+                  <div className="px-3 pb-3 space-y-3">
+                    {admins.length > 0 && (
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1 px-1">Admins</p>
+                        <div className="space-y-1.5">
+                          {admins.map(({ user }) => <UserRow key={user.uid} u={user} membershipRole="admin" />)}
+                        </div>
+                      </div>
+                    )}
+                    {regular.length > 0 && (
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-gray-400 mb-1 px-1">Members</p>
+                        <div className="space-y-1.5">
+                          {regular.map(({ user }) => <UserRow key={user.uid} u={user} membershipRole="viewer" />)}
+                        </div>
+                      </div>
+                    )}
+                    {pending.length > 0 && (
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-amber-700 mb-1 px-1">Pending approval</p>
+                        <div className="space-y-1.5">
+                          {pending.map(({ user }) => <UserRow key={user.uid} u={user} membershipRole="pending" />)}
+                        </div>
+                      </div>
+                    )}
+                    {admins.length === 0 && regular.length === 0 && pending.length === 0 && (
+                      <p className="text-xs text-gray-400 py-2 px-1">No members in this organisation.</p>
+                    )}
+                  </div>
                 )}
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      </section>
+
+      {/* ─── ORPHANED org users (data drift — surfaced for cleanup) ──── */}
+      {orphans.length > 0 && (
+        <section className="mb-6">
+          <h2 className="text-xs font-bold uppercase tracking-wider text-red-700 mb-2">
+            Unlinked org users ({orphans.length})
+            <span className="ml-2 font-normal text-[10px] text-gray-500 normal-case tracking-normal">
+              — user doc says orgAdmin/orgMember but no membership record exists
+            </span>
+          </h2>
+          <div className="space-y-1.5">
+            {orphans.map((u) => <UserRow key={u.uid} u={u} />)}
+          </div>
+        </section>
+      )}
+
+      {/* ─── INDIVIDUAL USERS ──────────────────────────────────────── */}
+      <section className="mb-6">
+        <h2 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+          Individual users ({indivUsers.length})
+        </h2>
+        <div className="space-y-1.5">
+          {indivUsers.length === 0 ? (
+            <p className="text-sm text-gray-400 py-4">No individual users.</p>
+          ) : indivUsers.map((u) => <UserRow key={u.uid} u={u} />)}
+        </div>
+      </section>
+
+      {/* ─── SUPER ADMINS ──────────────────────────────────────────── */}
+      <section className="mb-6">
+        <h2 className="text-xs font-bold uppercase tracking-wider text-gray-500 mb-2">
+          Super admins ({superAdmins.length})
+        </h2>
+        <div className="space-y-1.5">
+          {superAdmins.length === 0 ? (
+            <p className="text-sm text-gray-400 py-4">No super admins.</p>
+          ) : superAdmins.map((u) => <UserRow key={u.uid} u={u} />)}
+        </div>
+      </section>
 
       {/* Org-picker modal — required when promoting a user to an org role.
           Prevents the broken 'orgAdmin with orgId=null' state that leaves

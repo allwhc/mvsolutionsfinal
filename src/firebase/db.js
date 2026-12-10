@@ -133,6 +133,58 @@ export async function getOrgMembers(orgId) {
   return snap.docs.map((d) => ({ uid: d.id, ...d.data() }));
 }
 
+// Back-fill missing displayName/email on existing orgMembers records.
+// Historical rows (written before we started denormalising user fields
+// onto the membership doc) show up as "Unknown" in the Org Members list
+// because that page can't read /users/<uid> for non-self members
+// (Firestore rule blocks it). Super-admin can read all user docs, so
+// they run this once to patch the legacy rows. Idempotent — skips rows
+// that already have the fields.
+//
+// Returns { scanned, patched, skipped, missingUser } so the UI can
+// report what happened.
+export async function backfillOrgMemberNames(orgIds, usersByUid) {
+  let scanned = 0, patched = 0, skipped = 0, missingUser = 0;
+  for (const orgId of orgIds) {
+    let members;
+    try { members = await getOrgMembers(orgId); }
+    catch { continue; }
+    for (const m of members) {
+      scanned++;
+      const hasName  = typeof m.displayName === "string" && m.displayName.length > 0;
+      const hasEmail = typeof m.email === "string" && m.email.length > 0;
+      if (hasName && hasEmail) { skipped++; continue; }
+      const u = usersByUid[m.uid];
+      if (!u) { missingUser++; continue; }
+      const patch = {};
+      if (!hasName  && u.displayName) patch.displayName = u.displayName;
+      if (!hasEmail && u.email)       patch.email       = u.email;
+      if (Object.keys(patch).length === 0) { skipped++; continue; }
+      try {
+        await updateDoc(doc(db, "orgMembers", orgId, "members", m.uid), patch);
+        patched++;
+      } catch { /* best-effort; keep going */ }
+    }
+  }
+  return { scanned, patched, skipped, missingUser };
+}
+
+// Fetch membership records for several orgs in parallel. Returns a map
+// { orgId -> [{uid, role, status, displayName, email, ...}] }. Used by
+// the super-admin Users page to group users by org + sub-group them
+// into Admins / Members / Pending in one render pass.
+export async function getOrgMembersMap(orgIds) {
+  const entries = await Promise.all(
+    orgIds.map(async (orgId) => {
+      try { return [orgId, await getOrgMembers(orgId)]; }
+      catch { return [orgId, []]; }
+    })
+  );
+  const map = {};
+  entries.forEach(([orgId, members]) => { map[orgId] = members; });
+  return map;
+}
+
 // Approve a pending self-join. OrgAdmin can only flip the membership
 // record itself — Firestore rules block writes to another user's
 // /users/{uid} doc, so we can't touch orgId/role from here. Instead
