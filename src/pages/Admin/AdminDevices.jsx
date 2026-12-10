@@ -2156,66 +2156,85 @@ export default function AdminDevices() {
             {/* Scrolling body — all three sections live here */}
             <div className="flex-1 overflow-y-auto p-6 pt-4">
 
-            {/* Current state block — both rows at a glance so super-admin
-                always sees the ACTUAL state before editing. */}
+            {/* Current state block — ONE unified ownership line so super-admin
+                doesn't read "Current owner: unassigned" + "Attached to org: X"
+                as two conflicting signals. Org-owned and user-owned are the
+                same slot in the mental model: "who owns this device right now".
+                A conflict (both set) is called out explicitly so drift is
+                visible rather than silent. */}
             {(() => {
               const cur = ownerInfoFor(assignOwnerFor);
               const curOrgId = deviceOrgMap[assignOwnerFor.deviceCode] || null;
               const curOrgName = curOrgId ? (orgsMap[curOrgId]?.name || curOrgId) : null;
+              const hasOrg = !!curOrgId;
+              const hasUser = !!cur;
+              const conflict = hasOrg && hasUser;
               return (
-                <div className="mb-4 text-xs px-3 py-2 rounded-lg bg-gray-50 border border-gray-200 space-y-1">
-                  <div>
-                    <span className="text-gray-500">Current owner: </span>
-                    <span className="font-medium text-gray-900">
-                      {cur ? `${cur.name}${cur.email ? ` (${cur.email})` : ""}` : "— unassigned —"}
+                <div className={`mb-4 text-xs px-3 py-2 rounded-lg border ${
+                  conflict ? "bg-amber-50 border-amber-200" : "bg-gray-50 border-gray-200"
+                }`}>
+                  <span className="text-gray-500">Owned by: </span>
+                  {conflict ? (
+                    <span className="font-medium text-amber-900">
+                      ⚠️ Conflict — org <strong>{curOrgName}</strong> AND individual <strong>{cur.name}</strong>. Pick one below to resolve.
                     </span>
-                  </div>
-                  <div>
-                    <span className="text-gray-500">Attached to org: </span>
+                  ) : hasOrg ? (
                     <span className="font-medium text-gray-900">
-                      {curOrgName ? curOrgName : "— none —"}
+                      🏢 <strong>{curOrgName}</strong> <span className="text-gray-500">(organisation)</span>
                     </span>
-                  </div>
+                  ) : hasUser ? (
+                    <span className="font-medium text-gray-900">
+                      👤 <strong>{cur.name}</strong>{cur.email ? <span className="text-gray-500"> ({cur.email})</span> : null} <span className="text-gray-500">(individual)</span>
+                    </span>
+                  ) : (
+                    <span className="font-medium text-gray-500 italic">No owner — unassigned</span>
+                  )}
                 </div>
               );
             })()}
 
-            {/* ── Section 1: user-level owner ────────────────────── */}
-            <div className="mb-5">
-              <h4 className="text-xs font-semibold text-gray-700 mb-1 uppercase tracking-wide">User owner</h4>
-              <label className="block text-xs text-gray-500 mb-1">Pick a new owner from current subscribers</label>
-              {assignOwnerSubs.length === 0 ? (
-                <p className="text-xs text-gray-400 italic mb-2">
-                  No subscribers yet. Org-attached devices often have no user owner — that's fine.
-                </p>
-              ) : (
-                <select
-                  value={assignOwnerPick}
-                  onChange={(e) => setAssignOwnerPick(e.target.value)}
-                  className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm mb-2"
+            {/* ── Section 1: user-level owner ──────────────────────
+                Hidden when device is org-attached. Picking an owner here
+                only makes sense when the device isn't owned by an org —
+                otherwise the "owner" is the org itself, and this section
+                would read as a second ownership slot that doesn't exist. */}
+            {!deviceOrgMap[assignOwnerFor.deviceCode] && (
+              <div className="mb-5">
+                <h4 className="text-xs font-semibold text-gray-700 mb-1 uppercase tracking-wide">User owner</h4>
+                <label className="block text-xs text-gray-500 mb-1">Pick a new owner from current subscribers</label>
+                {assignOwnerSubs.length === 0 ? (
+                  <p className="text-xs text-gray-400 italic mb-2">
+                    No subscribers yet. Share the QR with someone first, or assign an organisation below.
+                  </p>
+                ) : (
+                  <select
+                    value={assignOwnerPick}
+                    onChange={(e) => setAssignOwnerPick(e.target.value)}
+                    className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm mb-2"
+                  >
+                    <option value="">— Unassigned (clear owner) —</option>
+                    {assignOwnerSubs.map((s) => {
+                      const u = usersMap[s.uid];
+                      const label = u
+                        ? `${u.displayName || u.email || s.uid.substring(0, 12)}${u.email ? ` — ${u.email}` : ""}`
+                        : s.uid.substring(0, 24) + "…";
+                      return (
+                        <option key={s.uid} value={s.uid}>
+                          {label}{s.isOwner ? " (current owner)" : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                )}
+                <button
+                  onClick={handleAssignOwner}
+                  disabled={assignOwnerTransferring}
+                  className="w-full bg-indigo-600 text-white py-1.5 rounded-lg text-sm font-medium hover:bg-indigo-700 disabled:opacity-50"
                 >
-                  <option value="">— Unassigned (clear owner) —</option>
-                  {assignOwnerSubs.map((s) => {
-                    const u = usersMap[s.uid];
-                    const label = u
-                      ? `${u.displayName || u.email || s.uid.substring(0, 12)}${u.email ? ` — ${u.email}` : ""}`
-                      : s.uid.substring(0, 24) + "…";
-                    return (
-                      <option key={s.uid} value={s.uid}>
-                        {label}{s.isOwner ? " (current owner)" : ""}
-                      </option>
-                    );
-                  })}
-                </select>
-              )}
-              <button
-                onClick={handleAssignOwner}
-                disabled={assignOwnerTransferring}
-                className="w-full bg-indigo-600 text-white py-1.5 rounded-lg text-sm font-medium hover:bg-indigo-700 disabled:opacity-50"
-              >
-                {assignOwnerPick ? "Set user owner" : "Clear user owner"}
-              </button>
-            </div>
+                  {assignOwnerPick ? "Set user owner" : "Clear user owner"}
+                </button>
+              </div>
+            )}
 
             {/* ── Section 2: unified ownership picker (org or individual) ──
                 A device can belong to EITHER an org OR an individual user,
