@@ -124,7 +124,7 @@ export default function TelegramNotificationsPanel({
           <li>You get a Telegram message when a tank crosses its Low or High level.</li>
           <li>The same alert won't repeat until the tank returns to normal and crosses again.</li>
           <li>Up to <strong>5 people</strong> can subscribe to alerts here.</li>
-          <li>Up to <strong>500 alerts per day</strong> across all your tanks. Enough for any real-world use.</li>
+          <li>Up to <strong>500 alerts per day</strong> across all your tanks.</li>
         </ul>
       </section>
 
