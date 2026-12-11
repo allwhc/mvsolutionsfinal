@@ -307,36 +307,13 @@ export async function addDeviceToOrg(orgId, deviceCode, deviceName, addedByUid) 
 // can retry. Firestore limit of 500 ops/batch caps us at ~250
 // subscriber-pairs per org-detach; realistically 5-20 subs.
 export async function removeDeviceFromOrg(orgId, deviceCode) {
-  // Step 1: delete the org-attachment doc (always).
+  // Only touches the orgDevices attachment doc here. The non-owner-sub
+  // wipe used to happen inline but Firestore rules block org admin from
+  // deleting other users' subscription rows. Moved to Cloud Function
+  // onOrgDeviceRemoved which fires on this delete (Admin SDK bypasses
+  // the cross-user rule safely). Result: UI sees the attachment vanish
+  // instantly; the sub-wipe completes a moment later server-side.
   await deleteDoc(doc(db, "orgDevices", orgId, "devices", deviceCode));
-
-  // Step 2: inspect the device's accessMode. If "open", we're done —
-  // personal subscribers all stay. Falls back to "invite" when unset
-  // (matches Subscribe.jsx default — safer, respects owner intent).
-  const catSnap = await getDoc(doc(db, "deviceCatalog", deviceCode));
-  if (!catSnap.exists()) return;
-  const cat = catSnap.data();
-  const accessMode = cat.accessMode || "invite";
-  if (accessMode === "open") return;
-
-  // Step 3: private device → wipe non-owner personal subs.
-  const ownerUid = cat.ownerUid || null;
-  const subsSnap = await getDocs(collection(db, "deviceSubscribers", deviceCode, "subscribers"));
-  if (subsSnap.empty) return;
-
-  const batch = writeBatch(db);
-  let batchedCount = 0;
-  for (const subDoc of subsSnap.docs) {
-    const subUid = subDoc.id;
-    if (ownerUid && subUid === ownerUid) continue;   // Owner keeps access
-    batch.delete(doc(db, "subscriptions", subUid, "devices", deviceCode));
-    batch.delete(doc(db, "deviceSubscribers", deviceCode, "subscribers", subUid));
-    batchedCount += 2;
-  }
-  // deviceCatalog.subscriberCount: not updated here. It's
-  // informational and stays in-sync naturally via subscribe/unsubscribe
-  // paths; worth correcting in a later cleanup pass if drift matters.
-  if (batchedCount > 0) await batch.commit();
 }
 
 // Pre-flight helper for the confirm dialog. Returns counts the UI can

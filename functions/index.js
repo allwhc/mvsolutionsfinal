@@ -4,6 +4,7 @@
 
 import { onCall, HttpsError } from "firebase-functions/v2/https";
 import { onValueWritten } from "firebase-functions/v2/database";
+import { onDocumentDeleted } from "firebase-functions/v2/firestore";
 import { initializeApp, getApps } from "firebase-admin/app";
 import { getMessaging } from "firebase-admin/messaging";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
@@ -542,6 +543,52 @@ export const adminDeleteUser = onCall(
       deletedSubscriptions: deviceCodes.length,
       wasInOrg: !!targetData?.orgId,
     };
+  }
+);
+
+// Fires after an orgDevices/<orgId>/devices/<code> doc is deleted.
+// Runs the "device left the org → wipe non-owner personal subscribers"
+// rule that used to live client-side in removeDeviceFromOrg. Moved here
+// because org admin can't delete OTHER users' subscription rows via
+// client SDK (Firestore rules block cross-user writes). Admin SDK
+// bypasses those rules safely.
+//
+// Rule recap (see project memory: 2026-12-09):
+//   - private device (accessMode = "invite" | "pin" | unset): wipe all
+//     personal subs except the catalog owner's — org takeover revoked,
+//     owner keeps their row.
+//   - open device (accessMode = "open"): skip the wipe entirely. "Open"
+//     is super-admin's explicit declaration that this tank is shared,
+//     so org changes shouldn't kick anyone off.
+//
+// Idempotent + safe to retry: unsubscribe deletes are already idempotent.
+export const onOrgDeviceRemoved = onDocumentDeleted(
+  {
+    region: "asia-southeast1",
+    document: "orgDevices/{orgId}/devices/{deviceCode}",
+  },
+  async (event) => {
+    const { deviceCode } = event.params;
+    const catSnap = await db.collection("deviceCatalog").doc(deviceCode).get();
+    if (!catSnap.exists) return;
+    const cat = catSnap.data();
+    const accessMode = cat.accessMode || "invite";
+    if (accessMode === "open") return;
+
+    const ownerUid = cat.ownerUid || null;
+    const subsSnap = await db.collection("deviceSubscribers").doc(deviceCode).collection("subscribers").get();
+    if (subsSnap.empty) return;
+
+    const batch = db.batch();
+    let batched = 0;
+    for (const subDoc of subsSnap.docs) {
+      const subUid = subDoc.id;
+      if (ownerUid && subUid === ownerUid) continue;
+      batch.delete(db.collection("subscriptions").doc(subUid).collection("devices").doc(deviceCode));
+      batch.delete(db.collection("deviceSubscribers").doc(deviceCode).collection("subscribers").doc(subUid));
+      batched += 2;
+    }
+    if (batched > 0) await batch.commit();
   }
 );
 
