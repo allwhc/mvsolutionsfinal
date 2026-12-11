@@ -77,14 +77,13 @@ export default function Subscribe() {
       // QR for a VTP-owned device from a Swagat admin silently added
       // it to Swagat too, leaving the device in both orgs' lists and
       // breaking the Admin > Devices filter.
-      if (!isSuperAdmin) {
-        const otherOrg = await findDeviceOrgAttachment(code.trim());
-        if (otherOrg && (!isOrg || otherOrg.orgId !== orgId)) {
-          setError("This device is already assigned to another organisation. Please contact SenseFlow support to have it transferred.");
-          setLoading(false);
-          return;
-        }
-      }
+      // Cross-org check removed from this pre-flight path. It used to call
+      // findDeviceOrgAttachment which scans every org's attachments — fine
+      // for super-admin but throws 'Missing or insufficient permissions'
+      // for org admin (Firestore rules let them read only their own org's
+      // orgDevices). The actual cross-org guard now runs server-side in
+      // the addDeviceToOrgSafe Cloud Function at subscribe time; same
+      // "already in another org" error message surfaces to the user then.
 
       const subs = await getDeviceSubscribers(code.trim());
       setSubscribers(subs);
