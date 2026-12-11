@@ -97,7 +97,11 @@ export default function DeviceAnalyticsModal({ deviceCode, deviceName, tankCapac
     setError(null);
     const endTs = Date.now();
     const startTs = endTs - RANGES[range].ms;
-    getHistoryByRange(deviceCode, startTs, endTs)
+    // includeSeed pulls the single most-recent point before startTs so
+    // interpolation can extend a flat line forward. Without it, a tank
+    // that hasn't reported in this window returns empty and the chart
+    // goes blank, hiding useful "last known level" information.
+    getHistoryByRange(deviceCode, startTs, endTs, /* includeSeed */ true)
       .then((data) => {
         if (cancelled) return;
         setCache((c) => ({ ...c, [range]: data || [] }));
@@ -201,19 +205,19 @@ export default function DeviceAnalyticsModal({ deviceCode, deviceName, tankCapac
           </button>
         </div>
 
-        {/* Range tabs */}
-        <div className="flex gap-2 px-5 pt-4">
-          {Object.entries(RANGES).map(([key, r]) => (
-            <button
-              key={key}
-              onClick={() => setRange(key)}
-              className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors ${
-                range === key ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-600 hover:bg-gray-200"
-              }`}
-            >
-              {r.label}
-            </button>
-          ))}
+        {/* Range dropdown — single picker covering short + long ranges.
+            Was three tabs (24h / 7d / 30d); got crowded once 1h/6h/12h
+            short-range options were added. One control handles all six. */}
+        <div className="px-5 pt-4">
+          <select
+            value={range}
+            onChange={(e) => setRange(e.target.value)}
+            className="px-3 py-1.5 rounded-lg text-xs font-medium bg-blue-50 text-blue-700 border border-blue-200 focus:outline-none focus:ring-2 focus:ring-blue-300"
+          >
+            {Object.entries(RANGES).map(([key, r]) => (
+              <option key={key} value={key}>{r.label}</option>
+            ))}
+          </select>
         </div>
 
         {/* Mini chart — with tanker markers overlay for ultrasonic +

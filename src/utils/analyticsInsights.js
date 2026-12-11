@@ -4,19 +4,33 @@
 // reused anywhere a history array + tank capacity are available.
 
 export const RANGES = {
-  "24h": { ms: 86400000,      stepMs: 15 * 60000,      label: "Last 24 hours" },
-  "7d":  { ms: 7 * 86400000,  stepMs: 60 * 60000,      label: "Last 7 days"  },
-  "30d": { ms: 30 * 86400000, stepMs: 6 * 60 * 60000,  label: "Last 30 days" },
+  "1h":  { ms: 60 * 60000,         stepMs: 1 * 60000,       label: "Last 1 hour"   },
+  "6h":  { ms: 6 * 60 * 60000,     stepMs: 5 * 60000,       label: "Last 6 hours"  },
+  "12h": { ms: 12 * 60 * 60000,    stepMs: 10 * 60000,      label: "Last 12 hours" },
+  "24h": { ms: 86400000,           stepMs: 15 * 60000,      label: "Last 24 hours" },
+  "7d":  { ms: 7 * 86400000,       stepMs: 60 * 60000,      label: "Last 7 days"   },
+  "30d": { ms: 30 * 86400000,      stepMs: 6 * 60 * 60000,  label: "Last 30 days"  },
 };
 
-// Event detection thresholds — tune here if customer usage patterns differ.
-//   Refill = level rose >= 25% within 30 minutes (motor pump / tanker)
-//   Drain  = level dropped >= 10% within 2 hours (household consumption)
-export const REFILL_PCT_THRESHOLD   = 25;
-export const REFILL_MAX_DURATION_MS = 30 * 60 * 1000;
-export const DRAIN_PCT_THRESHOLD    = 10;
-export const DRAIN_MAX_DURATION_MS  = 2 * 60 * 60 * 1000;
-export const MIN_POINTS_FOR_INSIGHTS = 5;
+// Event detection thresholds — two rules combined so we catch both
+// fast motor-pump refills AND slow underground-tank autofills:
+//
+//   Fast refill = level rose >= 15% within 30 minutes (motor pump / tanker)
+//   Slow refill = monotonic rise accumulating >= 15% over up to 2 hours
+//                 with no drop >= 3% breaking the trend (autofill / borewell)
+//   Drain       = level dropped >= 10% within 2 hours (household consumption)
+//
+// 15% threshold (down from 25%) catches partial top-ups that normal
+// usage actually experiences. Monotonic check prevents sensor noise
+// from being counted as a refill — a real fill rises consistently, a
+// noisy sensor jumps around.
+export const REFILL_PCT_THRESHOLD      = 15;
+export const REFILL_MAX_DURATION_MS    = 30 * 60 * 1000;
+export const SLOW_REFILL_DURATION_MS   = 2 * 60 * 60 * 1000;
+export const SLOW_REFILL_MAX_DROP_PCT  = 3;    // how much a sensor can "jiggle" during a slow refill and still count as monotonic
+export const DRAIN_PCT_THRESHOLD       = 10;
+export const DRAIN_MAX_DURATION_MS     = 2 * 60 * 60 * 1000;
+export const MIN_POINTS_FOR_INSIGHTS   = 5;
 
 // Spike-detection thresholds. A "spike" is an unphysical short-lived
 // sensor glitch that snaps up and back down (or vice versa) within a
@@ -185,21 +199,31 @@ export function cleanHistoryForAnalytics(history, sensorType = 2) {
 //
 // filterSpikes / smooth flags exist for debugging + admin only; default
 // production path always cleans on both layers.
+// Returns { filled, consumed, filledPct, consumedPct }. Litres figures
+// are only meaningful when tankCapacity > 0; percentage figures always
+// are. Tanks without capacity set should still show "moved 40% / 25%"
+// instead of lying about it as "0% / 0%".
 export function calcLitres(history, tankCapacity, { filterSpikes = true, smooth = true, sensorType = 2 } = {}) {
-  if (!tankCapacity || history.length < 2) return { filled: 0, consumed: 0 };
+  if (history.length < 2) return { filled: 0, consumed: 0, filledPct: 0, consumedPct: 0 };
   let rows = filterSpikes ? filterSpikesFromHistory(history, sensorType) : history;
   if (smooth) rows = smoothHistory(rows);
-  let filled = 0;
-  let consumed = 0;
+  let filledPct = 0;
+  let consumedPct = 0;
   for (let i = 1; i < rows.length; i++) {
     const prev = rows[i - 1].pct ?? 0;
     const curr = rows[i].pct ?? 0;
     const delta = curr - prev;
-    const litres = (Math.abs(delta) / 100) * tankCapacity;
-    if (delta > 0) filled   += litres;
-    else if (delta < 0) consumed += litres;
+    if (delta > 0) filledPct   += delta;
+    else if (delta < 0) consumedPct += -delta;
   }
-  return { filled: Math.round(filled), consumed: Math.round(consumed) };
+  const filled   = tankCapacity ? Math.round((filledPct   / 100) * tankCapacity) : 0;
+  const consumed = tankCapacity ? Math.round((consumedPct / 100) * tankCapacity) : 0;
+  return {
+    filled,
+    consumed,
+    filledPct:   Math.round(filledPct),
+    consumedPct: Math.round(consumedPct),
+  };
 }
 
 // Walk history greedily looking for fast rises (refill) and steady drops
@@ -212,25 +236,51 @@ export function detectEvents(history) {
   while (i < history.length - 1) {
     const a = history[i];
     const aPct = a.pct ?? 0;
+
+    // Fast refill: biggest rise within 30 min, must hit threshold.
+    let fastBestDelta = 0;
+    let fastBestIdx   = i + 1;
     let j = i + 1;
-    let bestDelta = 0;
-    let bestIdx = i + 1;
     while (j < history.length) {
       const b = history[j];
       const dt = b.ts - a.ts;
+      if (dt > REFILL_MAX_DURATION_MS) break;
       const dp = (b.pct ?? 0) - aPct;
-      if (dp > bestDelta && dt <= REFILL_MAX_DURATION_MS) {
-        bestDelta = dp;
-        bestIdx = j;
-      }
-      if (dt > DRAIN_MAX_DURATION_MS) break;
+      if (dp > fastBestDelta) { fastBestDelta = dp; fastBestIdx = j; }
       j++;
     }
-    if (bestDelta >= REFILL_PCT_THRESHOLD) {
-      events.push({ type: "refill", startTs: a.ts, endTs: history[bestIdx].ts, pctDelta: bestDelta });
-      i = bestIdx;
+    if (fastBestDelta >= REFILL_PCT_THRESHOLD) {
+      events.push({ type: "refill", startTs: a.ts, endTs: history[fastBestIdx].ts, pctDelta: fastBestDelta });
+      i = fastBestIdx;
       continue;
     }
+
+    // Slow refill: monotonic rise (allowing small jiggles) over up to 2h.
+    // Track the running peak within the window; if net rise from the
+    // starting point reaches threshold AND no single drop from the
+    // running peak exceeds SLOW_REFILL_MAX_DROP_PCT, it counts.
+    let slowPeak    = aPct;
+    let slowPeakIdx = i;
+    let slowOk      = true;
+    let slowEndIdx  = i + 1;
+    j = i + 1;
+    while (j < history.length) {
+      const b  = history[j];
+      const dt = b.ts - a.ts;
+      if (dt > SLOW_REFILL_DURATION_MS) break;
+      const bPct = b.pct ?? 0;
+      if (bPct > slowPeak) { slowPeak = bPct; slowPeakIdx = j; }
+      if (slowPeak - bPct > SLOW_REFILL_MAX_DROP_PCT) { slowOk = false; break; }
+      slowEndIdx = j;
+      j++;
+    }
+    if (slowOk && (slowPeak - aPct) >= REFILL_PCT_THRESHOLD) {
+      events.push({ type: "refill", startTs: a.ts, endTs: history[slowPeakIdx].ts, pctDelta: slowPeak - aPct, slow: true });
+      i = slowPeakIdx;
+      continue;
+    }
+
+    // Drain: biggest drop within 2h.
     let worstDelta = 0;
     let worstIdx = i + 1;
     j = i + 1;
@@ -239,10 +289,7 @@ export function detectEvents(history) {
       const dt = b.ts - a.ts;
       if (dt > DRAIN_MAX_DURATION_MS) break;
       const dp = (b.pct ?? 0) - aPct;
-      if (dp < worstDelta) {
-        worstDelta = dp;
-        worstIdx = j;
-      }
+      if (dp < worstDelta) { worstDelta = dp; worstIdx = j; }
       j++;
     }
     if (-worstDelta >= DRAIN_PCT_THRESHOLD) {
@@ -250,6 +297,7 @@ export function detectEvents(history) {
       i = worstIdx;
       continue;
     }
+
     i++;
   }
   return events;
@@ -364,8 +412,11 @@ export function generateInsights(history, tankCapacity, currentPct = null, senso
       const highest = Math.max(...pcts);
       const totals = calcLitres(cleanHistory, tankCapacity, { filterSpikes: false, smooth: false });
       if (tankCapacity > 0) {
-        if (totals.filled > 0)   bullets.push(`💧 Refilled ${formatLitres(totals.filled)} in this period`);
+        if (totals.filled   > 0) bullets.push(`💧 Refilled ${formatLitres(totals.filled)} in this period`);
         if (totals.consumed > 0) bullets.push(`🚰 Consumed ${formatLitres(totals.consumed)} in this period`);
+      } else {
+        if (totals.filledPct   > 0) bullets.push(`💧 Filled ${totals.filledPct}% worth of tank levels`);
+        if (totals.consumedPct > 0) bullets.push(`🚰 Drained ${totals.consumedPct}% worth of tank levels`);
       }
       bullets.push(`📉 Lowest level: ${lowest}%   |   📈 Highest: ${highest}%`);
       bullets.push("ℹ Tank was mostly steady during this period");
@@ -378,16 +429,24 @@ export function generateInsights(history, tankCapacity, currentPct = null, senso
   // to avoid a second (redundant) filter pass inside calcLitres.
   const totals = calcLitres(cleanHistory, tankCapacity, { filterSpikes: false, smooth: false });
 
+  // Litres when capacity is set, percentages when it isn't. Hide the
+  // bullet entirely if the value is 0 — "Filled 0%" tells the user
+  // nothing except "nothing moved net", which the chart already shows.
   if (tankCapacity > 0) {
-    bullets.push(`💧 Refilled ${formatLitres(totals.filled)} in this period`);
-    bullets.push(`🚰 Consumed ${formatLitres(totals.consumed)} in this period`);
+    if (totals.filled   > 0) bullets.push(`💧 Refilled ${formatLitres(totals.filled)} in this period`);
+    if (totals.consumed > 0) bullets.push(`🚰 Consumed ${formatLitres(totals.consumed)} in this period`);
   } else {
-    bullets.push(`💧 Filled ${totals.filled}% worth of tank levels`);
-    bullets.push(`🚰 Drained ${totals.consumed}% worth of tank levels`);
+    if (totals.filledPct   > 0) bullets.push(`💧 Filled ${totals.filledPct}% worth of tank levels`);
+    if (totals.consumedPct > 0) bullets.push(`🚰 Drained ${totals.consumedPct}% worth of tank levels`);
   }
 
   const spanMs = cleanHistory[cleanHistory.length - 1].ts - cleanHistory[0].ts;
-  const days = Math.max(1, spanMs / 86400000);
+  const hours = Math.max(1, spanMs / (60 * 60 * 1000));
+  const days  = Math.max(1, spanMs / 86400000);
+  // Hourly average — only meaningful when capacity is known.
+  if (tankCapacity > 0 && totals.consumed > 0) {
+    bullets.push(`⚡ Hourly average consumption: ${formatLitres(totals.consumed / hours)}`);
+  }
   if (tankCapacity > 0 && days >= 1) {
     bullets.push(`📅 Daily average consumption: ${formatLitres(totals.consumed / days)}`);
   }
@@ -396,13 +455,16 @@ export function generateInsights(history, tankCapacity, currentPct = null, senso
   const refills = events.filter((e) => e.type === "refill");
   const drains  = events.filter((e) => e.type === "drain");
 
+  // A "refill event" = sustained rise of 15% or more (fast or slow).
+  // Small top-ups below that threshold don't count; they're visible in
+  // the chart but noisy to flag individually.
   if (refills.length > 0) {
-    bullets.push(`🔁 ${refills.length} refill event${refills.length > 1 ? "s" : ""}`);
+    bullets.push(`🔁 ${refills.length} refill event${refills.length > 1 ? "s" : ""} (rise ≥ 15%)`);
     const refillHours = refills.map((e) => new Date(e.startTs).getHours());
     const refillPeak = mode(refillHours);
     if (refillPeak != null) bullets.push(`⏰ Tank usually fills around ${formatHour(refillPeak)}`);
   } else {
-    bullets.push(`🔁 No refill events detected`);
+    bullets.push(`🔁 No major refills (rise ≥ 15%) in this window`);
   }
 
   if (drains.length > 0) {
