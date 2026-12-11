@@ -592,5 +592,68 @@ export const onOrgDeviceRemoved = onDocumentDeleted(
   }
 );
 
+// Callable: attach a device to an organisation with cross-org uniqueness
+// check. Client-side guard breaks for org admins because Firestore rules
+// only let them read orgDevices/<their-org>/ — scanning other orgs
+// throws 'Missing or insufficient permissions'. Admin SDK bypasses that
+// so the check works for any role.
+//
+// Caller must be:
+//   - super-admin (can target any orgId), OR
+//   - an orgAdmin of the target orgId (can only target their own org)
+//
+// Returns:
+//   { ok: true } on success
+//   { ok: false, reason: "already_in_other_org", currentOrg: {orgId, name} }
+//   or throws HttpsError on auth/arg failure
+export const addDeviceToOrgSafe = onCall(
+  {
+    region: "asia-southeast1",
+    cors: true,
+  },
+  async (req) => {
+    const callerUid = req.auth?.uid;
+    if (!callerUid) throw new HttpsError("unauthenticated", "Login required");
+
+    const { orgId, deviceCode, deviceName } = req.data || {};
+    if (!orgId)      throw new HttpsError("invalid-argument", "orgId required");
+    if (!deviceCode) throw new HttpsError("invalid-argument", "deviceCode required");
+
+    // Caller must be super-admin OR an admin of the target org. Prevents
+    // one org's admin from attaching devices to another org.
+    const callerDoc = await db.collection("users").doc(callerUid).get();
+    const callerData = callerDoc.exists ? callerDoc.data() : null;
+    const isSuper   = callerData?.role === "superadmin";
+    const isOrgAdm  = callerData?.role === "orgAdmin" && callerData?.orgId === orgId;
+    if (!isSuper && !isOrgAdm) {
+      throw new HttpsError("permission-denied", "Only super-admin or the target org's admin can attach devices");
+    }
+
+    // Cross-org uniqueness: scan every org's attachments. Admin SDK
+    // bypasses the per-org read rule so this works uniformly.
+    const orgsSnap = await db.collection("orgs").get();
+    for (const orgDoc of orgsSnap.docs) {
+      const otherOrgId = orgDoc.id;
+      if (otherOrgId === orgId) continue;
+      const attachSnap = await db.collection("orgDevices").doc(otherOrgId).collection("devices").doc(deviceCode).get();
+      if (attachSnap.exists) {
+        return {
+          ok: false,
+          reason: "already_in_other_org",
+          currentOrg: { orgId: otherOrgId, name: orgDoc.data().name || otherOrgId },
+        };
+      }
+    }
+
+    // Safe to attach.
+    await db.collection("orgDevices").doc(orgId).collection("devices").doc(deviceCode).set({
+      deviceName: deviceName || deviceCode,
+      addedAt: FieldValue.serverTimestamp(),
+      addedBy: callerUid,
+    });
+    return { ok: true };
+  }
+);
+
 // ─── Telegram notifications — webhook + dispatcher ──────────────────
 export { telegramBotWebhook, onLiveWriteForTelegram } from "./telegram.js";

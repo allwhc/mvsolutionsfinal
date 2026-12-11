@@ -8,6 +8,8 @@ import {
   findDeviceOrgAttachment,
 } from "../firebase/db";
 import { extractDeviceCode } from "../utils/qrDeviceCode";
+import { httpsCallable } from "firebase/functions";
+import { functions } from "../firebase/config";
 
 export default function Subscribe() {
   const [searchParams] = useSearchParams();
@@ -145,13 +147,24 @@ export default function Subscribe() {
       //                 member sees it automatically, no personal subscribe.
       //   INDIVIDUAL  → per-user subscription (unchanged behavior).
       if (isOrg && orgId && isOrgAdmin) {
-        // Guarded write — refuses if the device is already attached to
-        // a different org. Defense-in-depth: handleLookup checks this
-        // too, but a stale deviceInfo (user kept the page open for a
-        // while) could race past that check. The DB helper re-verifies.
-        const result = await addDeviceToOrgGuarded(orgId, code.trim(), deviceName, user.uid);
+        // Cross-org uniqueness check needs to scan every org's attachments.
+        // Firestore rules only let an org admin read their OWN org — scanning
+        // others throws 'Missing or insufficient permissions'. The callable
+        // runs the check + write with Admin SDK so it works for both org
+        // admin and super-admin uniformly.
+        const call = httpsCallable(functions, "addDeviceToOrgSafe");
+        let result;
+        try {
+          const resp = await call({ orgId, deviceCode: code.trim(), deviceName });
+          result = resp.data;
+        } catch (e) {
+          setError(e.message || "Failed to add device. Try again.");
+          setLoading(false);
+          return;
+        }
         if (!result.ok) {
-          setError("This device is already assigned to another organisation. Please contact SenseFlow support to have it transferred.");
+          const otherName = result.currentOrg?.name || "another organisation";
+          setError(`This device is already assigned to ${otherName}. Please contact SenseFlow support to have it transferred.`);
           setLoading(false);
           return;
         }
