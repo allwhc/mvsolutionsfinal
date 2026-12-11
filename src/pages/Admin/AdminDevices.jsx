@@ -4,6 +4,7 @@ import { getAllDevices, approvePendingDevice, registerDevice, updateDevice, dele
 import { useAuth } from "../../context/AuthContext";
 import { sendTestCommand, sendTestCommandAwaitAck, sendRestartCommand, getPendingDevicesRTDB, listenToDeviceLive, listenToDeviceInfo, listenToValveConfig, setAnalyticsEnabled, setDiagnosticsEnabled, setNotifyEnabled, bulkSetConfigFlag, getDevicesInfoMap, getDevicesLiveMap, getDevicesConfigMap, getDeviceInfo, deleteHistoryOlderThan } from "../../firebase/rtdb";
 import { QRCodeSVG } from "qrcode.react";
+import { extractDeviceCode } from "../../utils/qrDeviceCode";
 import { downloadOwnerDeviceCsv } from "../../utils/ownerDeviceCsv";
 
 const DEVICE_CLASS = { 1: "Valve", 2: "Sensor", 3: "Motor", 4: "Pump Panel", "senseflowstandard": "SenseFlow Standard" };
@@ -1262,9 +1263,16 @@ export default function AdminDevices() {
       const scanner = new Html5Qrcode("admin-qr-reader");
       qrScannerRef.current = scanner;
       await scanner.start({ facingMode: "environment" }, { fps: 10, qrbox: 250 }, (text) => {
-        let code = text;
-        try { const url = new URL(text); code = url.searchParams.get("code") || text; } catch {}
+        // Handles WiFi-QR (new factory stickers with D: field), deep-link
+        // URLs, and bare device codes (legacy stickers). Returns null on
+        // anything unrecognised so we alert instead of silently feeding
+        // the manual-add form with garbage (e.g. the SSID string).
+        const code = extractDeviceCode(text);
         stopQrScanner();
+        if (!code) {
+          alert("Unrecognised QR. Expected a SenseFlow device sticker.");
+          return;
+        }
         setManualForm((prev) => ({ ...prev, deviceCode: code }));
         setShowManualAdd(true);
       });

@@ -7,6 +7,7 @@ import {
   addDeviceToOrg, addDeviceToOrgGuarded, isDeviceInOrg,
   findDeviceOrgAttachment,
 } from "../firebase/db";
+import { extractDeviceCode } from "../utils/qrDeviceCode";
 
 export default function Subscribe() {
   const [searchParams] = useSearchParams();
@@ -205,11 +206,17 @@ export default function Subscribe() {
         { facingMode: "environment" },
         { fps: 10, qrbox: 250 },
         (text) => {
-          let deviceCode = text;
-          try {
-            const url = new URL(text);
-            deviceCode = url.searchParams.get("code") || text;
-          } catch {}
+          // Shared parser handles WiFi-QR (new factory format with D:
+          // field), deep-link URLs, AND bare device codes (legacy).
+          // Returns null on anything that doesn't look like a SenseFlow
+          // code so we can surface a clear error instead of silently
+          // storing garbage in the input.
+          const deviceCode = extractDeviceCode(text);
+          if (!deviceCode) {
+            setError("This QR doesn't look like a SenseFlow device code. Check you're scanning the right sticker.");
+            stopScanner();
+            return;
+          }
           setCode(deviceCode);
           stopScanner();
         }
