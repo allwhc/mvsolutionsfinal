@@ -10,7 +10,7 @@ const MOTOR_STATES = {
   5: { label: "Overload", color: "text-red-700" },
 };
 
-export default function MotorCard({ deviceCode, deviceName, live, info, catalog, isOnline }) {
+export default function MotorCard({ deviceCode, deviceName, live, info, catalog, isOnline, colorByLevel }) {
   const sensorType = info?.sensorType ?? catalog?.sensorType ?? 0;
   const sensorCount = info?.sensorCount ?? catalog?.sensorCount ?? 0;
   const sensorBits = live?.sensorBits ?? 0;
@@ -72,6 +72,7 @@ export default function MotorCard({ deviceCode, deviceName, live, info, catalog,
         sensorCount={sensorCount}
         sensorError={sensorError}
         sensorType={sensorType}
+        colorByLevel={colorByLevel}
       />
 
       {/* Footer */}

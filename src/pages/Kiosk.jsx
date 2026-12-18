@@ -5,27 +5,30 @@ import { useDevices } from "../hooks/useDevices";
 import { useDebouncedAlerts } from "../hooks/useDebouncedAlerts";
 import { getOrgGroups } from "../firebase/db";
 
-// Level-band palette. Each band has three tones — deep (used litres),
-// mid (pct / band label / tile border), soft (out-of-total litres).
-// The three tones share the same hue so "12 KL / 40 KL" reads as one
-// object instead of two disconnected numbers.
-function bandFor(pct) {
-  if (pct <= 0) return {
-    key: "empty", label: "Empty",
+// Level-band palette. Four bands matching the universal "traffic light"
+// mapping for water: Red = alarm-low, Amber = half, Blue = good, Green
+// = near-full. Each band carries three tones — deep (used litres), mid
+// (pct / tile fill), soft (out-of-total litres) — same hue so "12 KL /
+// 40 KL" reads as one object.
+//
+// Scheme locked 2026-12-18 with user:
+//   0-25%  Red     — tank is low, refill
+//   25-50% Amber   — half, usable
+//   50-75% Blue    — good, water-theme
+//   75-100% Green  — near-full, healthy
+// Empty (pct <= 0) folds into Red — same visual alarm level.
+export function bandFor(pct) {
+  if (pct < 25) return {
+    key: "low", label: "Low",
     fill: "#dc2626", text: "#fff",
     deep: "#fca5a5", soft: "#7f1d1d",
   };
-  if (pct <= 25) return {
-    key: "low", label: "Low",
-    fill: "#ea580c", text: "#fff",
-    deep: "#fdba74", soft: "#7c2d12",
-  };
-  if (pct <= 50) return {
+  if (pct < 50) return {
     key: "half", label: "Half",
-    fill: "#eab308", text: "#111",
-    deep: "#fde047", soft: "#713f12",
+    fill: "#f59e0b", text: "#111",
+    deep: "#fcd34d", soft: "#78350f",
   };
-  if (pct <= 75) return {
+  if (pct < 75) return {
     key: "good", label: "Good",
     fill: "#0284c7", text: "#fff",
     deep: "#7dd3fc", soft: "#0c4a6e",

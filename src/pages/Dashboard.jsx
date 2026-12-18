@@ -138,6 +138,29 @@ export default function Dashboard() {
   // faults). Off by default, session-only, not per-device. Discoverable
   // by admins/installers only via word-of-mouth.
   const { debugMode, setDebugMode } = useDebugMode();
+
+  // Color-by-level toggle. OFF by default (classic blue water fill).
+  // When ON, every level-showing card's water fill recolors to the
+  // kiosk's 4-band palette so a user glancing at 10 tanks can spot the
+  // Red/Amber/Blue/Green state in a sweep without reading percentages.
+  // Stored per-browser so phone and laptop are independent. 'seen' key
+  // tracks the one-time "New" dot on the header button — clears on
+  // first interaction so the dot never reappears for the same browser.
+  const [colorByLevel, setColorByLevel] = useState(
+    () => localStorage.getItem("dash.colorByLevel") === "true"
+  );
+  useEffect(() => {
+    localStorage.setItem("dash.colorByLevel", String(colorByLevel));
+  }, [colorByLevel]);
+  const [colorBadgeSeen, setColorBadgeSeen] = useState(
+    () => localStorage.getItem("dash.colorByLevel.seen") === "true"
+  );
+  const markColorBadgeSeen = () => {
+    if (colorBadgeSeen) return;
+    setColorBadgeSeen(true);
+    localStorage.setItem("dash.colorByLevel.seen", "true");
+  };
+
   const [searchText, setSearchText] = useState("");
   const searchInputRef = useRef(null);
   useEffect(() => {
@@ -514,6 +537,38 @@ export default function Dashboard() {
               </svg>
             </button>
 
+            {/* Color-by-level toggle — recolors every level-showing card's
+                water fill into the kiosk Red/Amber/Blue/Green bands so a
+                sweep across many tanks surfaces the overall health at a
+                glance. localStorage per-browser; small "New" ping on
+                first visit dismisses on first click. */}
+            <button
+              onClick={() => { setColorByLevel((v) => !v); markColorBadgeSeen(); }}
+              className={`relative p-2 rounded-lg transition-colors ${
+                colorByLevel ? "bg-emerald-100 text-emerald-700" : "bg-gray-100 text-gray-500 hover:bg-gray-200"
+              }`}
+              title={colorByLevel
+                ? "Color by level ON — tanks colored Red (low) / Amber (half) / Blue (good) / Green (full). Click to turn off."
+                : "Color tanks by level — Red<25%, Amber<50%, Blue<75%, Green≥75%. Click to turn on."}
+              aria-label="Toggle color-by-level"
+            >
+              {/* Rainbow stripes icon. Four horizontal bars matching
+                  the Red/Amber/Blue/Green band order. Pure SVG, no
+                  external deps. */}
+              <svg className="w-5 h-5" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                <rect x="4" y="5"  width="16" height="3" rx="1" fill="#16a34a" stroke="none" />
+                <rect x="4" y="9"  width="16" height="3" rx="1" fill="#0284c7" stroke="none" />
+                <rect x="4" y="13" width="16" height="3" rx="1" fill="#f59e0b" stroke="none" />
+                <rect x="4" y="17" width="16" height="3" rx="1" fill="#dc2626" stroke="none" />
+              </svg>
+              {!colorBadgeSeen && (
+                <span className="absolute -top-0.5 -right-0.5 flex h-3 w-3">
+                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
+                  <span className="relative inline-flex rounded-full h-3 w-3 bg-emerald-500 border border-white"></span>
+                </span>
+              )}
+            </button>
+
             {/* Hidden probe-diagnostic toggle. Session-only (no localStorage)
                 so accidentally-turned-on state clears on refresh. Deliberately
                 unobtrusive: no icon change, no colour indication when off.
@@ -674,6 +729,7 @@ export default function Dashboard() {
                     valveAlertOpenHours={d.valveAlertOpenHours}
                     valveAlertClosedHours={d.valveAlertClosedHours}
                     onOpenAnalytics={() => setAnalyticsDevice(d)}
+                    colorByLevel={colorByLevel}
                   />
                 );
                 const inner = locked ? (

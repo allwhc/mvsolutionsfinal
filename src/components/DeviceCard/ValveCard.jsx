@@ -29,7 +29,7 @@ function getValveAlertFlash({ stateVal, timestamp, valveAlertOpenHours, valveAle
   return { flash: "", reason: "" };
 }
 
-export default function ValveCard({ deviceCode, deviceName, live, info, catalog, isOnline, valveAlertOpenHours, valveAlertClosedHours }) {
+export default function ValveCard({ deviceCode, deviceName, live, info, catalog, isOnline, valveAlertOpenHours, valveAlertClosedHours, colorByLevel }) {
   const sensorType = info?.sensorType ?? catalog?.sensorType ?? 1;
   const sensorCount = info?.sensorCount ?? catalog?.sensorCount ?? 4;
   const sensorBits = live?.sensorBits ?? 0;
@@ -179,6 +179,7 @@ export default function ValveCard({ deviceCode, deviceName, live, info, catalog,
           sensorCount={sensorCount}
           sensorError={sensorError}
           sensorType={sensorType}
+          colorByLevel={colorByLevel}
         />
       )}
 

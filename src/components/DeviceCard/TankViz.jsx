@@ -28,6 +28,17 @@ export function cmToFtIn(cm) {
   return `${ft} ft ${inches} in`;
 }
 
+// Color-by-level palette — same bands as kiosk bandFor(), kept inline
+// here to avoid a cross-dir import from pages/. Single-tone fill (used
+// for the water gradient) instead of the kiosk's three-tone palette
+// since the tile only shows one fill color here.
+function tankFillColor(pct) {
+  if (pct < 25) return { dark: "#7f1d1d", mid: "#dc2626", light: "#fca5a5" }; // Red
+  if (pct < 50) return { dark: "#78350f", mid: "#f59e0b", light: "#fcd34d" }; // Amber
+  if (pct < 75) return { dark: "#0c4a6e", mid: "#0284c7", light: "#7dd3fc" }; // Blue
+  return                { dark: "#14532d", mid: "#16a34a", light: "#86efac" }; // Green
+}
+
 export default function TankViz({
   confirmedPct, sensorBits, sensorCount, sensorError, sensorType,
   tankCapacityLitres,
@@ -35,6 +46,11 @@ export default function TankViz({
   // compute a meaningful value (ultrasonic + rawCm/geometry known).
   // Renders as a third stat pill next to LEVEL + VOLUME. Null → hide.
   waterDepthCm,
+  // Color-by-level mode — when true, water fill uses Red/Amber/Blue/Green
+  // bands keyed to pct instead of the default blue gradient. Dashboard
+  // header toggle. Sensor-error state still overrides (purple) so a
+  // probe fault is always visible regardless of color mode.
+  colorByLevel = false,
 }) {
   const pct = confirmedPct ?? 0;
   const prevPctRef = useRef(null);
@@ -130,7 +146,12 @@ export default function TankViz({
               height: `${Math.min(pct, 100)}%`,
               background: sensorError
                 ? "linear-gradient(to top, #7e22ce 0%, #a855f7 60%, #d8b4fe 100%)"
-                : "linear-gradient(to top, #1e3a8a 0%, #2563eb 50%, #60a5fa 100%)",
+                : colorByLevel
+                  ? (() => {
+                      const c = tankFillColor(pct);
+                      return `linear-gradient(to top, ${c.dark} 0%, ${c.mid} 50%, ${c.light} 100%)`;
+                    })()
+                  : "linear-gradient(to top, #1e3a8a 0%, #2563eb 50%, #60a5fa 100%)",
               boxShadow: "inset 0 2px 4px rgba(255,255,255,0.25)",
             }}
           />

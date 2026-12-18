@@ -89,7 +89,7 @@ function computeWaterDepthCm({ rawCm, pct, tankHeightCm, overflowCm, suctionCm }
 // the analytics popup via that callback instead of navigating to Device
 // Detail. Dashboard supplies it; Device Detail leaves it out so its inline
 // chart icon (if any) keeps original behavior.
-export default function SensorCard({ deviceCode, deviceName, live, info, catalog, isOnline, lastCleanedAt, cleanIntervalDays, tankCapacityLitres, alertLowPct, alertHighPct, onOpenAnalytics }) {
+export default function SensorCard({ deviceCode, deviceName, live, info, catalog, isOnline, lastCleanedAt, cleanIntervalDays, tankCapacityLitres, alertLowPct, alertHighPct, onOpenAnalytics, colorByLevel }) {
   const { debugMode } = useDebugMode();
   const sensorType = info?.sensorType ?? catalog?.sensorType ?? 1;
   const sensorCount = info?.sensorCount ?? catalog?.sensorCount ?? 4;
@@ -246,6 +246,7 @@ export default function SensorCard({ deviceCode, deviceName, live, info, catalog
                 suctionCm:    info?.suctionCm,
               })
             : null}
+          colorByLevel={colorByLevel}
         />
         {sensorOffline && (
           <div className="pointer-events-none absolute inset-0 flex items-start justify-center pt-2">

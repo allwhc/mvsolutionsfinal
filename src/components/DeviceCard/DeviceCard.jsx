@@ -6,10 +6,10 @@ import PumpProbeCard from "./PumpProbeCard";
 
 // deviceClass: 1=valve, 2=sensor, 3=motor, 4=pump (panel controller),
 //              "senseflowstandard"=tank controller
-export default function DeviceCard({ deviceCode, deviceName, live, info, catalog, isOnline, lastCleanedAt, cleanIntervalDays, tankCapacityLitres, alertLowPct, alertHighPct, valveAlertOpenHours, valveAlertClosedHours, onOpenAnalytics }) {
+export default function DeviceCard({ deviceCode, deviceName, live, info, catalog, isOnline, lastCleanedAt, cleanIntervalDays, tankCapacityLitres, alertLowPct, alertHighPct, valveAlertOpenHours, valveAlertClosedHours, onOpenAnalytics, colorByLevel }) {
   const deviceClass = info?.deviceClass ?? catalog?.deviceClass ?? 2;
 
-  const props = { deviceCode, deviceName, live, info, catalog, isOnline, lastCleanedAt, cleanIntervalDays, tankCapacityLitres, alertLowPct, alertHighPct, valveAlertOpenHours, valveAlertClosedHours, onOpenAnalytics };
+  const props = { deviceCode, deviceName, live, info, catalog, isOnline, lastCleanedAt, cleanIntervalDays, tankCapacityLitres, alertLowPct, alertHighPct, valveAlertOpenHours, valveAlertClosedHours, onOpenAnalytics, colorByLevel };
 
   // SenseFlow Standard — use MotorCard if present, otherwise SensorCard with level info
   if (deviceClass === "senseflowstandard") {
