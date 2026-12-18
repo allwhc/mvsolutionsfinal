@@ -7,6 +7,13 @@ import {
 } from "../../firebase/db";
 import { registerWithEmail } from "../../firebase/auth";
 
+// Soft cap on active members per org. Enforced here + on self-join via
+// invite link (OrgInvite/JoinOrg). Super-admin can bypass by creating
+// users through Admin > Users; when that happens the active count can
+// legitimately exceed MAX_MEMBERS, which the UI surfaces as a warning
+// banner instead of blocking the whole page.
+const MAX_MEMBERS = 10;
+
 export default function OrgMembers() {
   const { userData, user } = useAuth();
   const orgId = userData?.orgId;
@@ -45,6 +52,15 @@ export default function OrgMembers() {
   async function handleAdd(e) {
     e.preventDefault();
     setError("");
+    // Pre-flight cap check — count active members directly from loaded
+    // state so we don't create a Firebase Auth user (expensive + hard to
+    // undo) only to fail at the membership write. Pending don't count
+    // against cap (matches invite-link flow in JoinOrg.jsx).
+    const activeCount = members.filter((m) => (m.status || "active") === "active").length;
+    if (activeCount >= MAX_MEMBERS) {
+      setError(`Organisation has reached its ${MAX_MEMBERS}-member cap. Remove a member first, or contact SenseFlow to raise the limit.`);
+      return;
+    }
     try {
       const newUser = await registerWithEmail(newEmail, newPassword, newName);
       // Mirror membership role into the user doc. "admin" in the picker
@@ -142,15 +158,50 @@ export default function OrgMembers() {
   const pending = members.filter((m) => m.status === "pending");
   const active  = members.filter((m) => (m.status || "active") === "active");
 
+  // Active count drives the cap state. Read fresh on every render so
+  // Add/Remove instantly re-evaluates whether the "+ Add Member" button
+  // should show. Pending self-joiners don't count against cap.
+  const activeCount = active.length;
+  const atCap   = activeCount >= MAX_MEMBERS;
+  const overCap = activeCount >  MAX_MEMBERS;
+
   return (
     <div>
       <div className="flex items-center justify-between mb-6">
-        <h1 className="text-2xl font-bold text-gray-900">Members</h1>
-        <button onClick={() => setShowAdd(!showAdd)}
-          className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700">
-          + Add Member
-        </button>
+        <div className="flex items-center gap-3 flex-wrap">
+          <h1 className="text-2xl font-bold text-gray-900">Members</h1>
+          <span className={`text-xs font-semibold px-2 py-1 rounded-full ${
+            overCap ? "bg-amber-100 text-amber-800" :
+            atCap   ? "bg-red-100   text-red-700" :
+            activeCount >= MAX_MEMBERS - 2 ? "bg-yellow-100 text-yellow-800" :
+                      "bg-gray-100  text-gray-600"
+          }`}>
+            {activeCount} / {MAX_MEMBERS}
+          </span>
+        </div>
+        {!atCap ? (
+          <button onClick={() => setShowAdd(!showAdd)}
+            className="bg-blue-600 text-white px-4 py-2 rounded-lg text-sm font-medium hover:bg-blue-700">
+            + Add Member
+          </button>
+        ) : (
+          <span className="text-xs text-gray-500 italic px-3 py-2">
+            Remove a member to add a new one
+          </span>
+        )}
       </div>
+
+      {/* Over-cap banner — super-admin can create members via Admin > Users
+          that bypasses the client-side cap (orgs/<id>.memberCount isn't
+          incremented either). Surface the drift so org admin knows why
+          they can't add + what to do. Different from at-cap (10/10)
+          which is just the normal limit being reached. */}
+      {overCap && (
+        <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          <strong>⚠ Over capacity.</strong> This organisation has {activeCount} active members, above the {MAX_MEMBERS}-member cap.
+          Remove a member to go back under the limit, or contact SenseFlow to raise your organisation's cap.
+        </div>
+      )}
 
       {loadError && (
         <div className="mb-4 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700">
@@ -159,13 +210,21 @@ export default function OrgMembers() {
       )}
 
       {showAdd && (
-        <form onSubmit={handleAdd} className="bg-white rounded-xl border border-gray-200 p-4 mb-4 space-y-3">
-          <input type="text" placeholder="Full Name" value={newName} onChange={(e) => setNewName(e.target.value)}
+        /* autoComplete="off" + randomised field names stop the browser
+           from pre-filling the admin's own login credentials into this
+           "add someone else" form. Without this, Chrome happily dumps
+           the admin's email + password into the new-member inputs the
+           moment the form appears, which was confusing + dangerous
+           (one submit away from creating a duplicate account with the
+           admin's own email). The off-named inputs keep Firebase SDK
+           happy (it reads the state values, not the DOM attrs). */
+        <form onSubmit={handleAdd} autoComplete="off" className="bg-white rounded-xl border border-gray-200 p-4 mb-4 space-y-3">
+          <input type="text" name="sf-new-name" autoComplete="off" placeholder="Full Name" value={newName} onChange={(e) => setNewName(e.target.value)}
             className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" required />
-          <input type="email" placeholder="Email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)}
+          <input type="email" name="sf-new-email" autoComplete="off" placeholder="Email" value={newEmail} onChange={(e) => setNewEmail(e.target.value)}
             className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm" required />
           <div className="relative">
-            <input type={showPassword ? "text" : "password"} placeholder="Password" value={newPassword}
+            <input type={showPassword ? "text" : "password"} name="sf-new-password" autoComplete="new-password" placeholder="Password" value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               className="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm pr-10" required />
             <button type="button" onClick={() => setShowPassword(!showPassword)}
