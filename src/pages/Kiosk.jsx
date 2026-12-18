@@ -172,18 +172,52 @@ function PanelTileBody({ d, colorByLevel, compact }) {
         </div>
       )}
 
-      {/* Pump — small gear icon, rotates when running. CSS animation
-          scoped inline so no global stylesheet needed. */}
+      {/* Pump — centrifugal pump silhouette (motor body + impeller in a
+          volute housing, in/out pipe stubs). Instantly reads as "pump"
+          to anyone familiar with water plant diagrams. When running, the
+          impeller inside the volute spins; the body stays still so the
+          pipes and housing remain readable. */}
       <div className="flex flex-col items-center gap-0.5">
-        <svg
-          viewBox="0 0 24 24"
-          className={`h-8 w-8 ${isRunning ? "animate-spin" : ""}`}
-          fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
-          style={isRunning ? { animationDuration: "2.5s" } : undefined}
-        >
-          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
-          <circle cx="12" cy="12" r="3" fill="#111827" />
-        </svg>
+        <div className="relative h-8 w-9">
+          <svg viewBox="0 0 48 40" className="absolute inset-0 w-full h-full" preserveAspectRatio="xMidYMid meet">
+            {/* Suction pipe — left, horizontal into the volute */}
+            <rect x="2" y="20" width="10" height="8" rx="1" fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"} />
+            {/* Discharge pipe — top, vertical out of the motor */}
+            <rect x="20" y="2"  width="8"  height="8" rx="1" fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"} />
+            {/* Volute (snail-shell) housing around the impeller */}
+            <path
+              d="M 10 24
+                 C 10 14, 20 10, 28 14
+                 L 32 18
+                 A 10 10 0 1 1 18 32
+                 L 12 32
+                 C 10 30, 10 27, 10 24 Z"
+              fill="#111827"
+              stroke={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
+              strokeWidth="2"
+            />
+          </svg>
+          {/* Impeller — three curved blades on a hub, spinning when running. */}
+          <svg
+            viewBox="0 0 48 40"
+            className={`absolute inset-0 w-full h-full ${isRunning ? "animate-spin" : ""}`}
+            style={isRunning ? { animationDuration: "1.2s", transformOrigin: "50% 60%" } : { transformOrigin: "50% 60%" }}
+            preserveAspectRatio="xMidYMid meet"
+          >
+            <g transform="translate(24 24)">
+              <circle r="2.5" fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"} />
+              <path d="M 0 -2.5 Q 5 -2 5 2 L 2.5 0 Z"
+                    fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
+                    transform="rotate(0)" />
+              <path d="M 0 -2.5 Q 5 -2 5 2 L 2.5 0 Z"
+                    fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
+                    transform="rotate(120)" />
+              <path d="M 0 -2.5 Q 5 -2 5 2 L 2.5 0 Z"
+                    fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
+                    transform="rotate(240)" />
+            </g>
+          </svg>
+        </div>
         <span className={`text-[9px] font-bold uppercase leading-none ${
           isFault ? "text-red-300" : isRunning ? "text-green-300" : "text-neutral-400"
         }`}>
