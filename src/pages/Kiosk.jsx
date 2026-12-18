@@ -172,57 +172,56 @@ function PanelTileBody({ d, colorByLevel, compact }) {
         </div>
       )}
 
-      {/* Pump — centrifugal pump silhouette (motor body + impeller in a
-          volute housing, in/out pipe stubs). Instantly reads as "pump"
-          to anyone familiar with water plant diagrams. When running, the
-          impeller inside the volute spins; the body stays still so the
-          pipes and housing remain readable. */}
+      {/* Pump — same silhouette the Dashboard PumpCard uses, scaled to
+          tile size. Round housing with top outlet nozzle, 4 curved
+          impeller blades that spin when running, base pedestal. Dark-
+          theme stroke colors (lighter blue/red than the dashboard's
+          light-theme tones) so it reads clearly against the neutral-900
+          tile background. Label color + text mirrors dashboard wording. */}
       <div className="flex flex-col items-center gap-0.5">
-        <div className="relative h-8 w-9">
-          <svg viewBox="0 0 48 40" className="absolute inset-0 w-full h-full" preserveAspectRatio="xMidYMid meet">
-            {/* Suction pipe — left, horizontal into the volute */}
-            <rect x="2" y="20" width="10" height="8" rx="1" fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"} />
-            {/* Discharge pipe — top, vertical out of the motor */}
-            <rect x="20" y="2"  width="8"  height="8" rx="1" fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"} />
-            {/* Volute (snail-shell) housing around the impeller */}
-            <path
-              d="M 10 24
-                 C 10 14, 20 10, 28 14
-                 L 32 18
-                 A 10 10 0 1 1 18 32
-                 L 12 32
-                 C 10 30, 10 27, 10 24 Z"
-              fill="#111827"
-              stroke={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
-              strokeWidth="2"
-            />
-          </svg>
-          {/* Impeller — three curved blades on a hub, spinning when running. */}
-          <svg
-            viewBox="0 0 48 40"
-            className={`absolute inset-0 w-full h-full ${isRunning ? "animate-spin" : ""}`}
-            style={isRunning ? { animationDuration: "1.2s", transformOrigin: "50% 60%" } : { transformOrigin: "50% 60%" }}
-            preserveAspectRatio="xMidYMid meet"
-          >
-            <g transform="translate(24 24)">
-              <circle r="2.5" fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"} />
-              <path d="M 0 -2.5 Q 5 -2 5 2 L 2.5 0 Z"
-                    fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
-                    transform="rotate(0)" />
-              <path d="M 0 -2.5 Q 5 -2 5 2 L 2.5 0 Z"
-                    fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
-                    transform="rotate(120)" />
-              <path d="M 0 -2.5 Q 5 -2 5 2 L 2.5 0 Z"
-                    fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
-                    transform="rotate(240)" />
-            </g>
-          </svg>
-        </div>
+        <svg viewBox="0 0 80 90" className="h-14 w-12" preserveAspectRatio="xMidYMid meet">
+          {(() => {
+            const stroke = isFault ? "#f87171" : (isRunning ? "#60a5fa" : "#9ca3af");
+            const fill   = isFault ? "#450a0a" : (isRunning ? "#0c4a6e" : "#111827");
+            return (
+              <>
+                {/* Outlet nozzle on top */}
+                <rect x="34" y="4" width="12" height="14" rx="1.5" fill={fill} stroke={stroke} strokeWidth="2.5" />
+                {/* Round pump housing */}
+                <circle cx="40" cy="46" r="26" fill={fill} stroke={stroke} strokeWidth="3" />
+                {/* Impeller — 4 curved blades. transformOrigin pinned to
+                    the SVG viewBox center via transformBox:view-box so it
+                    rotates in place at any rendered size. */}
+                <g
+                  style={{
+                    transformOrigin: "40px 46px",
+                    transformBox: "view-box",
+                    animation: isRunning ? "kiosk-pump-spin 2s linear infinite" : "none",
+                  }}
+                >
+                  <g stroke={stroke} strokeWidth="2.5" fill="none" strokeLinecap="round">
+                    <path d="M 40 26 Q 46 36 40 46" />
+                    <path d="M 60 46 Q 50 48 40 46" />
+                    <path d="M 40 66 Q 34 56 40 46" />
+                    <path d="M 20 46 Q 30 44 40 46" />
+                  </g>
+                  <circle cx="40" cy="46" r="4" fill={stroke} />
+                </g>
+                {/* Base pedestal */}
+                <rect x="24" y="72" width="32" height="6" rx="1.5" fill={stroke} opacity="0.7" />
+                <rect x="18" y="78" width="44" height="4" rx="1" fill={stroke} opacity="0.5" />
+              </>
+            );
+          })()}
+        </svg>
         <span className={`text-[9px] font-bold uppercase leading-none ${
-          isFault ? "text-red-300" : isRunning ? "text-green-300" : "text-neutral-400"
+          isFault ? "text-red-300" : isRunning ? "text-blue-300" : "text-neutral-400"
         }`}>
-          {pumpLabel}
+          {isFault ? "Fault" : isRunning ? "Pumping" : "Idle"}
         </span>
+        {/* Keyframes once per tile instance. Safe to have multiple blocks
+            on the page — all define the same animation name. */}
+        <style>{`@keyframes kiosk-pump-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }`}</style>
       </div>
 
       {/* Destination OHT tank — same silhouette as regular tiles, scaled down. */}
