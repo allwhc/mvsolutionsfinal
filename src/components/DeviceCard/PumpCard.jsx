@@ -214,21 +214,32 @@ export function WaterFlow({ running, scale = 1 }) {
 // with a future ultrasonic terrace variant. Sensor fault → hollow
 // tank with a red X. Cleaning badge overlays top-right when the
 // catalog has a lastCleanedAtTerrace + cleanIntervalDaysTerrace.
-export function TerraceTank({ pct, isFault, running, cleaningBadge = null, scale = 1 }) {
+export function TerraceTank({ pct, isFault, running, cleaningBadge = null, scale = 1, colorByLevel = false }) {
   const w = Math.round(62 * scale);
   const h = Math.round(104 * scale);
   const innerTop    = 18;
   const innerBottom = 108;
   const innerH      = innerBottom - innerTop;
   const yStart      = innerBottom - Math.round((innerH * (pct || 0)) / 100);
+  // When color-by-level is ON, pick band hex pair keyed to pct.
+  // Default (OFF) keeps the classic blue gradient for continuity.
+  const grad = colorByLevel
+    ? (pct < 25 ? { top: "#fca5a5", bottom: "#7f1d1d" }
+    :  pct < 50 ? { top: "#fcd34d", bottom: "#78350f" }
+    :  pct < 75 ? { top: "#7dd3fc", bottom: "#0c4a6e" }
+    :              { top: "#86efac", bottom: "#14532d" })
+    : { top: "#60a5fa", bottom: "#1d4ed8" };
+  // Gradient id must be stable per-render but unique across different
+  // tank instances or React might reuse a stale defs block.
+  const gradId = `terr-grad-${scale}-${colorByLevel ? "c" : "b"}`;
   return (
     <div className="flex flex-col items-center gap-1.5">
       <div className="relative">
         <svg viewBox="0 0 70 120" style={{ width: w, height: h }} preserveAspectRatio="xMidYMid meet">
           <defs>
-            <linearGradient id={`terr-grad-${scale}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%"   stopColor="#60a5fa" />
-              <stop offset="100%" stopColor="#1d4ed8" />
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%"   stopColor={grad.top} />
+              <stop offset="100%" stopColor={grad.bottom} />
             </linearGradient>
             <clipPath id={`terr-clip-${scale}`}>
               <path d="M 10 20 Q 10 14 16 14 L 54 14 Q 60 14 60 20 L 60 104 Q 60 112 52 112 L 18 112 Q 10 112 10 104 Z" />
@@ -247,8 +258,8 @@ export function TerraceTank({ pct, isFault, running, cleaningBadge = null, scale
           {/* Water fill */}
           {!isFault && pct > 0 && (
             <g clipPath={`url(#terr-clip-${scale})`}>
-              <rect x="0" y={yStart} width="70" height={120 - yStart} fill={`url(#terr-grad-${scale})`} />
-              <ellipse cx="35" cy={yStart} rx="24" ry="2" fill="#93c5fd" opacity="0.85" />
+              <rect x="0" y={yStart} width="70" height={120 - yStart} fill={`url(#${gradId})`} />
+              <ellipse cx="35" cy={yStart} rx="24" ry="2" fill={grad.top} opacity="0.85" />
             </g>
           )}
           {/* Fault */}
@@ -325,7 +336,7 @@ function describeNextSchedule(schedules) {
   };
 }
 
-export default function PumpCard({ deviceCode, deviceName, live, info, catalog, isOnline, alertLowPct, alertHighPct }) {
+export default function PumpCard({ deviceCode, deviceName, live, info, catalog, isOnline, alertLowPct, alertHighPct, colorByLevel }) {
   const pumpState    = live?.pumpState    || "off";
   const sourceState  = live?.sourceState  || "dry";
   const hasSource    = info?.hasSource ?? live?.hasSource ?? false;
@@ -492,7 +503,7 @@ export default function PumpCard({ deviceCode, deviceName, live, info, catalog, 
         {hasSource && <WaterFlow running={isRunning} />}
         <PumpIcon running={isRunning} fault={pumpState === "fault"} maintenanceBadge={pumpMaintBadge} />
         <WaterFlow running={isRunning} />
-        <TerraceTank pct={terracePct} isFault={terraceFault} running={isRunning} cleaningBadge={terraceCleaningBadge} />
+        <TerraceTank pct={terracePct} isFault={terraceFault} running={isRunning} cleaningBadge={terraceCleaningBadge} colorByLevel={colorByLevel} />
       </div>
 
       {/* v118.0.6: sensor-offline banner — ONLY shows when the terrace

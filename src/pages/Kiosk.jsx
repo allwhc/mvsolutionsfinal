@@ -117,8 +117,117 @@ function alertSeverity(d) {
 // Presentational tile. Two layouts:
 //   compact = false (default) — SVG tank + name + pct + capacity
 //   compact = true            — no SVG; name + big pct + capacity only
+// Pump-panel detection. deviceClass 4 = pump controller. Panels have
+// a different live payload (terracePct for destination tank, sourceState
+// wet/dry, pumpState enum) so TankTile branches into a specialized
+// layout that shows source→pump→OHT instead of one tank silhouette.
+function isPanelDevice(d) {
+  return (d.info?.deviceClass ?? d.catalog?.deviceClass) === 4;
+}
+
+// Pump-panel tile body. Shows source dot (if configured), pump icon
+// (rotating when running), and OHT tank silhouette with level fill.
+// Takes the same colorByLevel + isOnline + isAlert decorations as the
+// main TankTile wrapper so it inherits the desaturation/band color.
+function PanelTileBody({ d, colorByLevel, compact }) {
+  const pumpState    = d.live?.pumpState   || "off";
+  const sourceState  = d.live?.sourceState || "dry";
+  const hasSource    = d.info?.hasSource ?? d.live?.hasSource ?? false;
+  const terracePct   = typeof d.live?.terracePct === "number"
+    ? d.live.terracePct
+    : (d.live?.confirmedPct ?? 0);
+  const isRunning    = pumpState === "auto" || pumpState === "manual" || pumpState === "starting";
+  const isFault      = pumpState === "fault";
+  const pumpLabel    = isFault ? "Fault"
+                     : pumpState === "auto"     ? "Auto"
+                     : pumpState === "manual"   ? "Manual"
+                     : pumpState === "starting" ? "Starting"
+                     : "Idle";
+
+  // OHT fill gradient — reuses the color-by-level palette inline.
+  const grad = colorByLevel
+    ? (terracePct < 25 ? { top: "#fca5a5", bot: "#7f1d1d" }
+    :  terracePct < 50 ? { top: "#fcd34d", bot: "#78350f" }
+    :  terracePct < 75 ? { top: "#7dd3fc", bot: "#0c4a6e" }
+    :                     { top: "#86efac", bot: "#14532d" })
+    : { top: "#60a5fa", bot: "#1d4ed8" };
+  const yStart      = 240 - Math.round((180 * terracePct) / 100);
+
+  return (
+    <div className="flex-1 flex items-center justify-around p-2 gap-1">
+      {/* Source — shown only when panel has a source configured. */}
+      {hasSource && (
+        <div className="flex flex-col items-center gap-0.5">
+          <svg viewBox="0 0 60 50" className="h-10 w-12" preserveAspectRatio="xMidYMid meet">
+            {/* Simple sump silhouette */}
+            <path d="M 6 20 Q 6 14 12 14 L 48 14 Q 54 14 54 20 L 54 38 Q 54 44 46 44 L 14 44 Q 6 44 6 38 Z"
+                  fill={sourceState === "wet" ? "#0c4a6e" : "#111827"} stroke={sourceState === "wet" ? "#60a5fa" : "#dc2626"} strokeWidth="2" />
+            {sourceState === "wet" && (
+              <rect x="6" y="28" width="48" height="16" fill="#60a5fa" opacity="0.75" />
+            )}
+          </svg>
+          <span className={`text-[9px] font-bold uppercase leading-none ${sourceState === "wet" ? "text-blue-300" : "text-red-300"}`}>
+            {sourceState === "wet" ? "Wet" : "Dry"}
+          </span>
+        </div>
+      )}
+
+      {/* Pump — small gear icon, rotates when running. CSS animation
+          scoped inline so no global stylesheet needed. */}
+      <div className="flex flex-col items-center gap-0.5">
+        <svg
+          viewBox="0 0 24 24"
+          className={`h-8 w-8 ${isRunning ? "animate-spin" : ""}`}
+          fill={isFault ? "#dc2626" : isRunning ? "#22c55e" : "#64748b"}
+          style={isRunning ? { animationDuration: "2.5s" } : undefined}
+        >
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          <circle cx="12" cy="12" r="3" fill="#111827" />
+        </svg>
+        <span className={`text-[9px] font-bold uppercase leading-none ${
+          isFault ? "text-red-300" : isRunning ? "text-green-300" : "text-neutral-400"
+        }`}>
+          {pumpLabel}
+        </span>
+      </div>
+
+      {/* Destination OHT tank — same silhouette as regular tiles, scaled down. */}
+      <div className="flex flex-col items-center gap-0.5">
+        <svg viewBox="0 0 150 260" className="h-16 w-10" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <clipPath id={`clip-panel-${d.deviceCode}`}>
+              <path d="M 15 60 Q 15 50 25 50 L 125 50 Q 135 50 135 60 L 135 220 Q 135 240 115 240 L 35 240 Q 15 240 15 220 Z" />
+            </clipPath>
+            <linearGradient id={`grad-panel-${d.deviceCode}-${colorByLevel ? "c" : "b"}`} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor={grad.top} />
+              <stop offset="100%" stopColor={grad.bot} />
+            </linearGradient>
+          </defs>
+          <path d="M 15 60 Q 15 50 25 50 L 125 50 Q 135 50 135 60 L 135 220 Q 135 240 115 240 L 35 240 Q 15 240 15 220 Z"
+                fill="#1f2937" stroke="#94a3b8" strokeWidth="3" />
+          <rect x="10" y="30" width="130" height="14" rx="4" fill="#475569" />
+          {terracePct > 0 && (
+            <g clipPath={`url(#clip-panel-${d.deviceCode})`}>
+              <rect x="0" y={yStart} width="150" height={240 - yStart} fill={`url(#grad-panel-${d.deviceCode}-${colorByLevel ? "c" : "b"})`} />
+              <ellipse cx="75" cy={yStart} rx="65" ry="3" fill={grad.top} opacity="0.7" />
+            </g>
+          )}
+        </svg>
+        <span className="text-[10px] font-black leading-none" style={{ color: grad.top }}>{terracePct}%</span>
+      </div>
+    </div>
+  );
+}
+
 function TankTile({ d, isOnline, colorByLevel, compact, isAlert }) {
-  const pct        = d.live?.confirmedPct ?? 0;
+  // Pump panels publish the OHT level as terracePct on /live — use
+  // it for band detection + the "FULL / HALF" label so the panel tile's
+  // top banner reflects the destination tank's state, not the panel
+  // controller's own (which is always 0 / N/A).
+  const isPanel    = isPanelDevice(d);
+  const pct        = isPanel
+    ? (typeof d.live?.terracePct === "number" ? d.live.terracePct : 0)
+    : (d.live?.confirmedPct ?? 0);
   const flags      = d.live?.flags ?? 0;
   // Sensor-fault bit (flags & 0x01) is meaningful for ultrasonic
   // (transducer failure, out-of-range distance, hardware issue that
@@ -238,7 +347,12 @@ function TankTile({ d, isOnline, colorByLevel, compact, isAlert }) {
         )}
       </div>
 
-      {compact ? (
+      {isPanelDevice(d) && !compact ? (
+        // Pump-panel specialized body: source → pump → OHT. Same tile
+        // chrome (band label, desaturation if offline, alert ring) so
+        // it slots cleanly into the normal + alert grids.
+        <PanelTileBody d={d} colorByLevel={colorByLevel} compact={compact} />
+      ) : compact ? (
         // Compact: name on top, big pct, then litres as two harmonised
         // tones of the same hue — deep (used) + soft badge (of total)
         // so both numbers stay legible + visually connected. Offline

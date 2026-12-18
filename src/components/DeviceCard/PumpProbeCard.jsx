@@ -220,13 +220,25 @@ function WaterFlow({ running, scale = 1 }) {
 //     to open the detail page.
 // Discrete fill stays at 0 / 50 / 100 so the visual difference between
 // states is obvious — intermediate values aren't a thing on probes.
-function TerraceTank({ pct, isFault, running, cleaningBadge = null, scale = 1, state = "empty" }) {
+function TerraceTank({ pct, isFault, running, cleaningBadge = null, scale = 1, state = "empty", colorByLevel = false }) {
   const w = Math.round(62 * scale);
   const h = Math.round(104 * scale);
   const innerTop    = 18;
   const innerBottom = 108;
   const innerH      = innerBottom - innerTop;
   const yStart      = innerBottom - Math.round((innerH * (pct || 0)) / 100);
+  // Color-by-level palette (same as PumpCard.TerraceTank). Probe tanks
+  // only populate pct at 0/50/100 so three of the four bands are the
+  // ones that actually show up here: Red=0 (empty), Blue≈50 (half),
+  // Green=100 (full). Still safe to include Amber for the <25 bucket
+  // if a probe ever reports non-standard intermediate pct.
+  const grad = colorByLevel
+    ? (pct < 25 ? { top: "#fca5a5", bottom: "#7f1d1d" }
+    :  pct < 50 ? { top: "#fcd34d", bottom: "#78350f" }
+    :  pct < 75 ? { top: "#7dd3fc", bottom: "#0c4a6e" }
+    :              { top: "#86efac", bottom: "#14532d" })
+    : { top: "#60a5fa", bottom: "#1d4ed8" };
+  const gradId = `terr-grad-probe-${scale}-${colorByLevel ? "c" : "b"}`;
   // Probe wetness derived from the discrete terrace-state enum:
   //   empty → both dry
   //   half  → low wet, high dry
@@ -248,11 +260,11 @@ function TerraceTank({ pct, isFault, running, cleaningBadge = null, scale = 1, s
       <div className="relative">
         <svg viewBox="0 0 70 120" style={{ width: w, height: h }} preserveAspectRatio="xMidYMid meet">
           <defs>
-            <linearGradient id={`terr-grad-${scale}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%"   stopColor="#60a5fa" />
-              <stop offset="100%" stopColor="#1d4ed8" />
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%"   stopColor={grad.top} />
+              <stop offset="100%" stopColor={grad.bottom} />
             </linearGradient>
-            <clipPath id={`terr-clip-${scale}`}>
+            <clipPath id={`terr-clip-probe-${scale}`}>
               <path d="M 10 20 Q 10 14 16 14 L 54 14 Q 60 14 60 20 L 60 104 Q 60 112 52 112 L 18 112 Q 10 112 10 104 Z" />
             </clipPath>
           </defs>
@@ -268,9 +280,9 @@ function TerraceTank({ pct, isFault, running, cleaningBadge = null, scale = 1, s
           />
           {/* Water fill */}
           {!isFault && pct > 0 && (
-            <g clipPath={`url(#terr-clip-${scale})`}>
-              <rect x="0" y={yStart} width="70" height={120 - yStart} fill={`url(#terr-grad-${scale})`} />
-              <ellipse cx="35" cy={yStart} rx="24" ry="2" fill="#93c5fd" opacity="0.85" />
+            <g clipPath={`url(#terr-clip-probe-${scale})`}>
+              <rect x="0" y={yStart} width="70" height={120 - yStart} fill={`url(#${gradId})`} />
+              <ellipse cx="35" cy={yStart} rx="24" ry="2" fill={grad.top} opacity="0.85" />
             </g>
           )}
           {/* Probe indicators — sit just outside the tank body on the
@@ -360,7 +372,7 @@ function describeNextSchedule(schedules) {
   };
 }
 
-export default function PumpProbeCard({ deviceCode, deviceName, live, info, catalog, isOnline, alertLowPct, alertHighPct }) {
+export default function PumpProbeCard({ deviceCode, deviceName, live, info, catalog, isOnline, alertLowPct, alertHighPct, colorByLevel }) {
   const pumpState    = live?.pumpState    || "off";
   const sourceState  = live?.sourceState  || "dry";
   const hasSource    = info?.hasSource ?? live?.hasSource ?? false;
@@ -537,7 +549,7 @@ export default function PumpProbeCard({ deviceCode, deviceName, live, info, cata
         {hasSource && <WaterFlow running={isRunning} />}
         <PumpIcon running={isRunning} fault={pumpState === "fault"} maintenanceBadge={pumpMaintBadge} />
         <WaterFlow running={isRunning} />
-        <TerraceTank pct={terracePct} isFault={terraceFault} running={isRunning} cleaningBadge={terraceCleaningBadge} state={terraceStateRaw} />
+        <TerraceTank pct={terracePct} isFault={terraceFault} running={isRunning} cleaningBadge={terraceCleaningBadge} state={terraceStateRaw} colorByLevel={colorByLevel} />
       </div>
 
       {/* v118.0.6: sensor-offline banner — ONLY shows when the terrace
