@@ -34,7 +34,7 @@
 //   - State-based re-arm so sustained-low = 1 message
 
 import { onRequest } from "firebase-functions/v2/https";
-import { onValueWritten } from "firebase-functions/v2/database";
+import { onValueCreated } from "firebase-functions/v2/database";
 import { defineSecret } from "firebase-functions/params";
 import { initializeApp, getApps } from "firebase-admin/app";
 import { getFirestore, FieldValue } from "firebase-admin/firestore";
@@ -257,59 +257,77 @@ export const telegramBotWebhook = onRequest({
 });
 
 // ─────────────────────────────────────────────────────────────────
-// Function 2: onLiveWriteForTelegram (RTDB onValueWritten)
+// Function 2: onHistoryWriteForTelegram (RTDB onValueCreated)
 //
-// Architecture decision 2026-11-19: "Option X — cloud listens on /live".
-// Function fires on EVERY /live write from every device, exits fast
-// (microseconds) when the device's org/user hasn't enabled Telegram.
-// No firmware dependency, no notifyOn flag required, no telegram_trigger
-// node needed. Super-admin's per-org/per-user toggle on Admin >
-// Notifications > Telegram is the ONLY gate.
+// Architecture decision 2026-12-18: moved from /live to /history to
+// cut invocations ~95% and use the cleaner, firmware-filtered data
+// the charts already trust.
 //
-// Trade-off accepted: at 500-device scale ~300K invocations/month,
-// essentially free (free tier is 2M/month). At 10K devices ~$6/month.
-// If fleet grows beyond 50K we'd migrate to Pub/Sub message-filter
-// pattern or device-side filter — for now, fast-exit is simplest + clean.
+// Why /history (not /live):
+//   /live rewrites every 30 sec with raw sensor output — ~288K writes
+//   per device per day at fleet scale. The function fired on every one,
+//   fast-exiting when org wasn't Telegram-enabled, but still ran.
+//   /history is firmware-filtered: pushed only when level moved ≥5%
+//   from last push OR 15 min heartbeat elapsed. Same data the UI shows,
+//   ~1/15th the invocations (~10K-15K/day fleet-wide).
 //
-// Threshold detection + state-based re-arm:
-// ──────────────────────────────────────────
-// Fires ONCE on the downward cross of alertLowPct (level went from
-// >thr → ≤thr) OR the upward cross of alertHighPct (<thr → ≥thr).
-// Re-armed only when level returns across threshold in the opposite
-// direction. Tank stuck at 18% for 2 days = 1 Low message total.
-// Armed state persists in RTDB /alertArmed/{code}/{low|high} so a
-// Cloud Function cold-start doesn't resend.
+// Latency tradeoff: alert now fires within 1-15 min of the real crossing
+// (whenever the next history push lands) instead of within 30 sec.
+// Acceptable for water tanks; user reaction time far exceeds that
+// anyway. If ever needed for fast-moving signals (valve, pump), those
+// still have /live listeners separately.
 //
-// Four safeguards (per design memo):
-//   1. Per (device, alertType) 15-min cooldown — secondary guard
-//      against sensor jitter at the exact threshold edge
+// Threshold detection + state-based re-arm (unchanged logic):
+//   Fires ONCE on the downward cross of alertLowPct (prev > thr →
+//   current ≤ thr) OR upward cross of alertHighPct (prev < thr →
+//   current ≥ thr). Re-armed on return in the opposite direction.
+//   Tank stuck at 18% for 2 days = 1 Low message total.
+//
+// Tracking previous value: history entries are keyed by push-id, not
+// sequenced, so the trigger can't compare before/after on the same
+// event. Instead we read the PREVIOUS history entry via a bounded
+// query (orderByChild/ts limitToLast 2, drop the just-written one).
+//
+// Four safeguards (unchanged):
+//   1. Per (device, alertType) 15-min cooldown
 //   2. Per-org per-day cap 500 trigger events
 //   3. Max 5 subscribers per scope (enforced at subscribe time)
 //   4. Audit log of every dispatch to /notifyAudit/
 // ─────────────────────────────────────────────────────────────────
 
-export const onLiveWriteForTelegram = onValueWritten({
-  ref: "/devices/{deviceCode}/live",
+export const onHistoryWriteForTelegram = onValueCreated({
+  ref: "/devices/{deviceCode}/history/{entryKey}",
   region: "asia-southeast1",
   instance: undefined,
   secrets: [TELEGRAM_DEFAULT_BOT_TOKEN],
 }, async (event) => {
   const deviceCode = event.params.deviceCode;
-  const before = event.data.before.val() || {};
-  const after  = event.data.after.val()  || {};
+  const entryKey = event.params.entryKey;
+  const after = event.data.val() || {};
 
   try {
-    // Fast exits — these are the "~free" path for devices whose org
-    // doesn't have Telegram enabled. Order matters: cheapest check first.
+    // Fast exits — order matters: cheapest check first.
 
-    // Exit 1: payload invalid / deleted — not a real live write.
-    const currentPct = typeof after.confirmedPct === "number" ? after.confirmedPct : null;
+    // Exit 1: payload invalid — not a real history entry.
+    const currentPct = typeof after.pct === "number" ? after.pct : null;
     if (currentPct === null) return;
 
-    // Exit 2: pct didn't change — no crossing possible. /live can get
-    // rewritten on heartbeat with same pct; no work for us in that case.
-    const previousPct = typeof before.confirmedPct === "number" ? before.confirmedPct : null;
-    if (previousPct === currentPct) return;
+    // Fetch the single PREVIOUS history entry so we can compare for
+    // threshold crossings. limitToLast(2) returns the newest two
+    // entries ordered by ts; drop the one that IS this trigger, keep
+    // the earlier one as "previous". If none exists (first-ever entry
+    // for this device), nothing to compare against — exit silently.
+    const prevQuerySnap = await rtdb.ref(`devices/${deviceCode}/history`)
+      .orderByChild("ts")
+      .limitToLast(2)
+      .get();
+    if (!prevQuerySnap.exists()) return;
+    const entries = [];
+    prevQuerySnap.forEach((child) => { entries.push({ key: child.key, ...child.val() }); });
+    const previous = entries.find((e) => e.key !== entryKey);
+    const previousPct = previous && typeof previous.pct === "number" ? previous.pct : null;
+    if (previousPct === null) return;      // first entry ever OR query raced
+    if (previousPct === currentPct) return; // heartbeat with same pct, no crossing possible
 
     // Load device catalog ONCE (used by both gate checks + message).
     const catSnap = await db.doc(`deviceCatalog/${deviceCode}`).get();
@@ -394,7 +412,7 @@ export const onLiveWriteForTelegram = onValueWritten({
 
     const botToken = await resolveBotToken(scope, scopeId);
     if (!botToken) {
-      logger.error("onLiveWriteForTelegram: no bot token resolved", { scope, scopeId });
+      logger.error("onHistoryWriteForTelegram: no bot token resolved", { scope, scopeId });
       return;
     }
 
@@ -409,7 +427,7 @@ export const onLiveWriteForTelegram = onValueWritten({
     // on pump refills), each respecting its own cooldown + armed state.
     for (const { alertType, threshold } of crossings) {
       if (currentCount >= EVENTS_PER_ORG_PER_DAY_MAX) {
-        logger.info("onLiveWriteForTelegram: daily cap hit, silent drop", { auditKey, currentCount });
+        logger.info("onHistoryWriteForTelegram: daily cap hit, silent drop", { auditKey, currentCount });
         break;
       }
 
@@ -419,7 +437,7 @@ export const onLiveWriteForTelegram = onValueWritten({
       const cooldownSnap = await cooldownRef.get();
       const lastFiredMs = cooldownSnap.exists() ? Number(cooldownSnap.val()) : 0;
       if (nowMs - lastFiredMs < COOLDOWN_MS) {
-        logger.info("onLiveWriteForTelegram: cooldown suppressed", { deviceCode, alertType });
+        logger.info("onHistoryWriteForTelegram: cooldown suppressed", { deviceCode, alertType });
         continue;
       }
 
@@ -459,13 +477,13 @@ export const onLiveWriteForTelegram = onValueWritten({
         }),
       ]);
 
-      logger.info("onLiveWriteForTelegram: dispatched", {
+      logger.info("onHistoryWriteForTelegram: dispatched", {
         deviceCode, alertType, pct: currentPct, scope, scopeId,
         subscribers: subsSnap.size, ok: okCount, fail: failCount,
       });
     }
   } catch (e) {
-    logger.error("onLiveWriteForTelegram error:", e, { deviceCode });
+    logger.error("onHistoryWriteForTelegram error:", e, { deviceCode });
     // Swallow — don't let Firebase retry this write-trigger (would spam).
   }
 });

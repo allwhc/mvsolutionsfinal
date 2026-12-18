@@ -656,4 +656,4 @@ export const addDeviceToOrgSafe = onCall(
 );
 
 // ─── Telegram notifications — webhook + dispatcher ──────────────────
-export { telegramBotWebhook, onLiveWriteForTelegram } from "./telegram.js";
+export { telegramBotWebhook, onHistoryWriteForTelegram } from "./telegram.js";
