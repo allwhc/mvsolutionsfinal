@@ -291,13 +291,12 @@ function TankTile({ d, isOnline, colorByLevel, compact, isAlert }) {
   const innerH      = innerBottom - innerTop;
   const yStart      = innerBottom - Math.round((innerH * pct) / 100);
 
-  // Offline tiles: desaturated (filter: grayscale 60% + brightness 0.65)
-  // so last-known level stays readable but immediately visually recedes
-  // compared to live tiles. Border also drops to grey, reinforcing the
-  // "snapshot, not live" message. Alert flash still wins if the tile
-  // was in alert when it went offline (shouldn't happen often but
-  // keeps the hierarchy correct).
-  const offlineDim = !isOnline && !sensorErr;
+  // Offline tiles keep the band color + last-known pct fully visible.
+  // Rationale (reaffirmed 2026-12-18): a desaturated/grey tile reads
+  // as "tank gone" to a customer glancing at the kiosk, when the tank
+  // is fine — only the device stopped reporting. We surface staleness
+  // instead via a small grey "OFFLINE · Nh ago" chip in the band's
+  // right-hand corner (replacing the earlier subtle clock icon).
   return (
     <div
       className={
@@ -306,44 +305,33 @@ function TankTile({ d, isOnline, colorByLevel, compact, isAlert }) {
       }
       style={{
         background: "#111827",
-        borderColor: offlineDim ? "#57534e" : tileTint,
-        filter: offlineDim ? "grayscale(60%) brightness(0.72)" : undefined,
+        borderColor: tileTint,
       }}
     >
-      {/* Top band. Three modes:
-          - Online  → band color + band label (FULL / HALF / etc)
-          - Offline → amber/grey "⚠ OFFLINE · Nh ago" chip replacing
-                      the label, telling the viewer instantly that the
-                      number below is stale (desaturation on the rest
-                      of the tile reinforces it). Last-seen hours tells
-                      an installer how long it's been without panicking
-                      a customer (short "Nh ago", not "3 hours offline").
-          - Sensor-fault → purple "Sensor Fault" label. */}
+      {/* Top band — band color + label (FULL/HALF/etc). When offline,
+          a small inline grey chip sits in the right-hand corner showing
+          "⚠ OFFLINE · Nh ago" so a technician sees staleness at a
+          glance without the tile itself changing color. Sensor-fault
+          replaces the band label with "Sensor Fault" (purple elsewhere). */}
       <div
         className="px-2 py-1 flex items-center justify-between text-[10px] font-bold uppercase tracking-wider"
-        style={{
-          background: !isOnline && !sensorErr ? "#78716c" : tileTint,
-          color: !isOnline && !sensorErr ? "#fff" : band.text,
-        }}
+        style={{ background: tileTint, color: band.text }}
       >
-        {!isOnline && !sensorErr ? (
-          <>
-            <span className="flex items-center gap-1">
-              <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />
-              </svg>
-              OFFLINE
-            </span>
+        <span>{sensorErr ? "Sensor Fault" : band.label}</span>
+        {!isOnline && !sensorErr && (
+          <span className="flex items-center gap-1 bg-neutral-700 text-neutral-200 px-1.5 py-0.5 rounded">
+            <svg className="w-2.5 h-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24" strokeWidth={2.5}>
+              <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126zM12 15.75h.007v.008H12v-.008z" />
+            </svg>
+            OFFLINE
             {(() => {
               const ts = d.info?.deviceClass === 4 ? d.live?.ts : d.info?.lastSeen;
               if (!ts) return null;
               const mins = Math.max(1, Math.round((Date.now() - ts) / 60000));
-              const label = mins < 60 ? `${mins}m ago` : mins < 1440 ? `${Math.round(mins / 60)}h ago` : `${Math.round(mins / 1440)}d ago`;
-              return <span className="opacity-80">{label}</span>;
+              const label = mins < 60 ? `${mins}m` : mins < 1440 ? `${Math.round(mins / 60)}h` : `${Math.round(mins / 1440)}d`;
+              return <span className="opacity-75">· {label} ago</span>;
             })()}
-          </>
-        ) : (
-          <span>{sensorErr ? "Sensor Fault" : band.label}</span>
+          </span>
         )}
       </div>
 
